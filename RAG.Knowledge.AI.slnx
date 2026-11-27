@@ -1,0 +1,4 @@
+﻿<Solution>
+  <Project Path="RAG.Knowledge.AI.csproj" />
+  <Project Path="RAG.Knowledge.AI.Tests/RAG.Knowledge.AI.Tests.csproj" />
+</Solution>

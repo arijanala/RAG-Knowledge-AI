@@ -1,0 +1,62 @@
+@page "/search"
+@inject ApiClient Api
+
+<PageTitle>Search</PageTitle>
+
+<h1>Semantic search</h1>
+<p class="muted">Retrieval only. Results: <code>documentId, fileName, pageNumber, chunkIndex, score, text</code>.</p>
+
+<div class="form">
+    <textarea @bind="_query" @bind:event="oninput" placeholder="Azure" rows="2" disabled="@_busy"></textarea>
+    <div class="row">
+        <label class="field">Limit <input type="number" min="1" max="20" @bind="_limit" disabled="@_busy" /></label>
+        <label class="field">Min score <input type="number" step="0.01" min="0" max="1" @bind="_scoreThreshold" disabled="@_busy" /></label>
+        <input type="text" @bind="_documentId" placeholder="Optional documentId" disabled="@_busy" class="grow" />
+        <button class="btn" @onclick="Run" disabled="@(_busy || string.IsNullOrWhiteSpace(_query))">Search</button>
+    </div>
+</div>
+
+@if (_busy) { <p class="muted"><span class="spinner"></span> Searching…</p> }
+@if (_error is not null) { <div class="alert error">@_error</div> }
+@if (_response is not null)
+{
+    <p class="muted">@_response.ResultCount result(s) in @_response.SearchTimeMs ms</p>
+    @if (_response.Results.Count == 0) { <p>No results.</p> }
+    @foreach (var r in _response.Results)
+    {
+        <section class="result">
+            <div class="row">
+                <strong>@(r.FileName ?? "Unknown")</strong>
+                <span class="badge">p. @(r.PageNumber?.ToString() ?? "?")</span>
+                <span class="badge">chunk @(r.ChunkIndex?.ToString() ?? "?")</span>
+                <span class="badge ok">score @r.Score.ToString("0.000")</span>
+            </div>
+            <p class="prose">@r.Text</p>
+            <div class="meta"><span>documentId: <code>@r.DocumentId</code></span></div>
+        </section>
+    }
+}
+
+@code {
+    private string _query = "Azure";
+    private int _limit = 5;
+    private double _scoreThreshold;
+    private string? _documentId;
+    private bool _busy;
+    private string? _error;
+    private SearchResponse? _response;
+
+    private async Task Run()
+    {
+        _busy = true; _error = null; _response = null;
+        try
+        {
+            _response = await Api.SearchAsync(new DocumentSearchRequest(
+                _query, _limit, _scoreThreshold > 0 ? _scoreThreshold : null,
+                string.IsNullOrWhiteSpace(_documentId) ? null : _documentId));
+            if (_response is null) _error = "Search request failed.";
+        }
+        catch (Exception ex) { _error = ex.Message; }
+        finally { _busy = false; }
+    }
+}

@@ -1,0 +1,12 @@
+bin/
+obj/
+*.user
+*.suo
+.vs/
+.vscode/
+**/.DS_Store
+*.bak
+!.gitkeep
+appsettings.*.json
+!appsettings.json
+!appsettings.Development.json

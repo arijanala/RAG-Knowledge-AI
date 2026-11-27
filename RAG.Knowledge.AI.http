@@ -1,0 +1,45 @@
+@RAG_Knowledge_AI_HostAddress = http://localhost:5085
+
+### Health
+GET {{RAG_Knowledge_AI_HostAddress}}/health
+
+### Readiness
+GET {{RAG_Knowledge_AI_HostAddress}}/ready
+
+### OpenAPI
+GET {{RAG_Knowledge_AI_HostAddress}}/openapi/v1.json
+
+### Chat
+POST {{RAG_Knowledge_AI_HostAddress}}/api/v1/chat
+Content-Type: application/json
+
+{ "message": "Say hello in one word." }
+
+### PDF preview
+POST {{RAG_Knowledge_AI_HostAddress}}/api/v1/documents/preview
+Content-Type: multipart/form-data; boundary=boundary
+
+### Index
+POST {{RAG_Knowledge_AI_HostAddress}}/api/v1/documents/index
+Content-Type: multipart/form-data; boundary=boundary
+
+### Search
+POST {{RAG_Knowledge_AI_HostAddress}}/api/v1/documents/search
+Content-Type: application/json
+
+{ "query": "Azure", "limit": 3 }
+
+### Ask
+POST {{RAG_Knowledge_AI_HostAddress}}/api/v1/documents/ask
+Content-Type: application/json
+
+{ "query": "What cloud experience does the candidate have?", "limit": 3 }
+
+### Async index
+POST {{RAG_Knowledge_AI_HostAddress}}/api/v1/documents/index/async
+
+### Job status
+GET {{RAG_Knowledge_AI_HostAddress}}/api/v1/documents/index/jobs/JOB_ID
+
+### Delete document
+DELETE {{RAG_Knowledge_AI_HostAddress}}/api/v1/documents/DOCUMENT_ID

@@ -1,0 +1,79 @@
+@page "/ask"
+@inject ApiClient Api
+
+<PageTitle>Ask</PageTitle>
+
+<h1>Ask your documents</h1>
+<p class="muted">Retrieval + OpenCode answer. Inline <code>[Source N, p. X]</code> citations. Answer fields: <code>answer, status, model, performance</code>.</p>
+
+<div class="form">
+    <textarea @bind="_query" @bind:event="oninput" placeholder="What cloud experience does the candidate have?" rows="3" disabled="@_busy"></textarea>
+    <div class="row">
+        <label class="field">Limit
+            <input type="number" min="1" max="20" @bind="_limit" disabled="@_busy" />
+        </label>
+        <label class="field">Min score
+            <input type="number" step="0.01" min="0" max="1" @bind="_scoreThreshold" disabled="@_busy" />
+        </label>
+        <input type="text" @bind="_documentId" placeholder="Optional documentId filter" disabled="@_busy" class="grow" />
+        <button class="btn" @onclick="OnAsk" disabled="@(_busy || string.IsNullOrWhiteSpace(_query))">Ask</button>
+    </div>
+</div>
+
+@if (_busy)
+{
+    <p class="muted"><span class="spinner"></span> Retrieving + generating…</p>
+}
+@if (_error is not null) { <div class="alert error">@_error</div> }
+@if (_response is not null)
+{
+    <section class="answer">
+        <div class="row"><h3>Answer</h3><span class="badge @StatusClass(_response.Status)">@_response.Status</span></div>
+        <div class="prose">@_response.Answer</div>
+        @if (_response.Notice is not null) { <div class="alert info">@_response.Notice</div> }
+        @if (_response.Performance is { } p)
+        {
+            <div class="meta">
+                <span>model: <code>@_response.Model</code></span>
+                <span>@p.TotalTimeMs ms</span>
+                <span>emb @p.EmbeddingTimeMs</span>
+                <span>ret @p.RetrievalTimeMs</span>
+                <span>gen @p.GenerationTimeMs</span>
+                <span>@p.PromptTokens + @p.GeneratedTokens tok</span>
+                <span>@p.TokensPerSecond tok/s</span>
+            </div>
+        }
+    </section>
+}
+
+@code {
+    private string _query = "What cloud experience does the candidate have?";
+    private int _limit = 3;
+    private double _scoreThreshold;
+    private string? _documentId;
+    private bool _busy;
+    private string? _error;
+    private AskResponse? _response;
+
+    private async Task OnAsk()
+    {
+        _busy = true; _error = null; _response = null;
+        try
+        {
+            _response = await Api.AskAsync(new DocumentAskRequest(
+                _query, _limit, _scoreThreshold > 0 ? _scoreThreshold : null,
+                string.IsNullOrWhiteSpace(_documentId) ? null : _documentId));
+            if (_response is null) _error = "Ask request failed.";
+        }
+        catch (Exception ex) { _error = ex.Message; }
+        finally { _busy = false; }
+    }
+
+    private static string StatusClass(AnswerStatus s) => s switch
+    {
+        AnswerStatus.Answered => "ok",
+        AnswerStatus.InsufficientEvidence => "warn",
+        AnswerStatus.RetrievalOnly => "warn",
+        _ => ""
+    };
+}

@@ -1,0 +1,31 @@
+@page "/"
+
+<PageTitle>Knowledge Assistant</PageTitle>
+
+<h1>Knowledge Assistant</h1>
+<p class="lead">RAG over your PDFs + standalone chat, powered by OpenCode CLI, local hashing embeddings, and Qdrant.</p>
+
+<div class="cards">
+    <a class="card" href="/ask">
+        <h3>🔎 Ask</h3>
+        <p>Ask a question; get an evidence-based answer with inline <code>[Source N, p. X]</code> citations.</p>
+    </a>
+    <a class="card" href="/search">
+        <h3>📑 Search</h3>
+        <p>Semantic retrieval over indexed chunks; see score, document, page, chunk.</p>
+    </a>
+    <a class="card" href="/chat">
+        <h3>💬 Chat</h3>
+        <p>Standalone LLM chat (no retrieval).</p>
+    </a>
+    <a class="card" href="/index">
+        <h3>📄 Index PDF</h3>
+        <p>Upload a PDF → extract → chunk → embed → store. Preview first.</p>
+    </a>
+    <a class="card" href="/documents">
+        <h3>🗂️ Documents</h3>
+        <p>List indexed documents; delete by <code>documentId</code>.</p>
+    </a>
+</div>
+
+<p class="muted">API base: <code>/api/v1</code> · Health: <a href="/health" target="_blank">/health</a> · OpenAPI: <a href="/openapi/v1.json" target="_blank">/openapi/v1.json</a></p>

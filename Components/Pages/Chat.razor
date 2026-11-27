@@ -1,0 +1,60 @@
+@page "/chat"
+@inject ApiClient Api
+
+<PageTitle>Chat</PageTitle>
+
+<h1>Chat</h1>
+<p class="muted">Standalone LLM chat. No retrieval.</p>
+
+<div class="form">
+    <textarea @bind="_message" @bind:event="oninput" placeholder="Ask anything…" rows="3" disabled="@_busy"></textarea>
+    <div class="row">
+        <input type="text" @bind="_system" placeholder="Optional system prompt" disabled="@_busy" class="grow" />
+        <button class="btn" @onclick="Send" disabled="@(_busy || string.IsNullOrWhiteSpace(_message))">Send</button>
+    </div>
+</div>
+
+@if (_busy)
+{
+    <p class="muted"><span class="spinner"></span> Thinking…</p>
+}
+@if (_error is not null)
+{
+    <div class="alert error">@_error</div>
+}
+@if (_response is not null)
+{
+    <section class="answer">
+        <h3>Answer</h3>
+        <div class="prose">@_response.Answer</div>
+        <div class="meta">
+            <span>model: <code>@_response.Model</code></span>
+            @if (_response.Performance is { } p)
+            {
+                <span>@p.TotalTimeMs ms</span>
+                <span>@p.GeneratedTokens tok</span>
+                <span>@p.TokensPerSecond tok/s</span>
+            }
+        </div>
+    </section>
+}
+
+@code {
+    private string _message = "Say hello in one word.";
+    private string? _system;
+    private bool _busy;
+    private string? _error;
+    private ChatResponse? _response;
+
+    private async Task Send()
+    {
+        _busy = true; _error = null; _response = null;
+        try
+        {
+            _response = await Api.ChatAsync(new ChatRequest(_message, string.IsNullOrWhiteSpace(_system) ? null : _system));
+            if (_response is null) _error = "Chat request failed.";
+        }
+        catch (Exception ex) { _error = ex.Message; }
+        finally { _busy = false; }
+    }
+}

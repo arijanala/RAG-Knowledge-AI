@@ -1,0 +1,134 @@
+@page "/index"
+@inject ApiClient Api
+
+<PageTitle>Index PDFs</PageTitle>
+
+<h1>Index PDFs</h1>
+<p class="muted">Upload one/multiple PDFs or a folder → extract → sanitize → token-chunk → embed → Qdrant. Max 20 MB per PDF.</p>
+
+<div class="form">
+    <label class="muted" for="pdf-files">PDF file(s)</label>
+    <InputFile id="pdf-files" OnChange="OnFileChanged" accept="application/pdf,.pdf" multiple disabled="@_busy" />
+    <label class="muted" for="pdf-folder">Folder (selects PDFs inside)</label>
+    <InputFile id="pdf-folder" OnChange="OnFileChanged" accept="application/pdf,.pdf" multiple webkitdirectory disabled="@_busy" />
+    <div class="row">
+        <button class="btn secondary" @onclick="Preview" disabled="@(_busy || _files.Count == 0)">Preview @(_files.Count > 0 ? _files.Count : "")</button>
+        <button class="btn" @onclick="OnIndex" disabled="@(_busy || _files.Count == 0)">Index @(_files.Count > 0 ? _files.Count : "")</button>
+        @if (_files.Count > 0)
+        {
+            <span class="muted">@_files.Count PDF@(_files.Count == 1 ? "" : "s") selected</span>
+        }
+    </div>
+</div>
+
+@if (_busy) { <p class="muted"><span class="spinner"></span> Working…</p> }
+@if (_error is not null) { <div class="alert error">@_error</div> }
+
+@if (_previews.Count > 0)
+{
+    <section class="answer">
+        <h3>Preview @_previews.Count PDF@(_previews.Count == 1 ? "" : "s")</h3>
+        @foreach (var preview in _previews)
+        {
+            <div class="meta">
+                <span>@preview.FileName</span>
+                <span>@preview.PageCount pages</span>
+                <span>@preview.TotalCharacters chars</span>
+                <span>@preview.ChunkCount chunks</span>
+            </div>
+            @foreach (var c in preview.Chunks.Take(3))
+            {
+                <section class="result"><div class="row"><span class="badge">p. @c.PageNumber</span><span class="badge">chunk @c.ChunkIndex</span></div><p class="prose">@c.Text</p></section>
+            }
+        }
+    </section>
+}
+
+@if (_indexes.Count > 0)
+{
+    <section class="answer">
+        <h3>✅ Indexed @_indexes.Count PDF@(_indexes.Count == 1 ? "" : "s")</h3>
+        @foreach (var index in _indexes)
+        {
+            <div class="meta">
+                <span>documentId: <code>@index.DocumentId</code></span>
+                <span>@index.FileName</span>
+                <span>@index.IndexedChunks chunks</span>
+                <span>@index.PageCount pages</span>
+                <span>@index.TotalCharacters chars</span>
+                <span>@index.ElapsedMs ms</span>
+                <span>collection: <code>@index.Collection</code></span>
+            </div>
+            @if (index.Warnings.Count > 0)
+            {
+                <ul class="muted">@foreach (var w in index.Warnings) { <li>@w</li> }</ul>
+            }
+        }
+        <a class="btn" href="/ask">Ask your documents →</a>
+    </section>
+}
+
+@code {
+    private const long MaxFileSize = 20L * 1024 * 1024;
+    private readonly List<IBrowserFile> _files = new();
+    private readonly List<IndexResponse> _indexes = new();
+    private readonly List<PreviewResponse> _previews = new();
+    private bool _busy;
+    private string? _error;
+
+    private void OnFileChanged(InputFileChangeEventArgs e)
+    {
+        _files.Clear();
+        _files.AddRange(e.GetMultipleFiles(int.MaxValue)
+            .Where(f => f.Name.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)));
+        _previews.Clear();
+        _indexes.Clear();
+        _error = null;
+    }
+
+    private async Task Preview()
+    {
+        if (_files.Count == 0) return;
+        _busy = true; _error = null; _previews.Clear();
+        var errors = new List<string>();
+        try
+        {
+            foreach (var file in _files.ToList())
+            {
+                try
+                {
+                    using var s = file.OpenReadStream(MaxFileSize);
+                    var preview = await Api.PreviewPdfAsync(s, file.Name);
+                    if (preview is null) errors.Add($"{file.Name}: preview failed.");
+                    else _previews.Add(preview);
+                }
+                catch (Exception ex) { errors.Add($"{file.Name}: {ex.Message}"); }
+            }
+            _error = errors.Count > 0 ? string.Join("\n", errors) : null;
+        }
+        finally { _busy = false; }
+    }
+
+    private async Task OnIndex()
+    {
+        if (_files.Count == 0) return;
+        _busy = true; _error = null; _indexes.Clear();
+        var errors = new List<string>();
+        try
+        {
+            foreach (var file in _files.ToList())
+            {
+                try
+                {
+                    using var s = file.OpenReadStream(MaxFileSize);
+                    var index = await Api.IndexPdfAsync(s, file.Name);
+                    if (index is null) errors.Add($"{file.Name}: indexing failed.");
+                    else _indexes.Add(index);
+                }
+                catch (Exception ex) { errors.Add($"{file.Name}: {ex.Message}"); }
+            }
+            _error = errors.Count > 0 ? string.Join("\n", errors) : null;
+        }
+        finally { _busy = false; }
+    }
+}

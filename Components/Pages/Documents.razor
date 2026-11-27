@@ -1,0 +1,57 @@
+@page "/documents"
+@inject ApiClient Api
+
+<PageTitle>Documents</PageTitle>
+
+<h1>Indexed documents</h1>
+
+<button class="btn secondary" @onclick="Load" disabled="@_busy">Refresh</button>
+@if (_busy) { <span class="muted"><span class="spinner"></span></span> }
+@if (_error is not null) { <div class="alert error">@_error</div> }
+
+@if (_docs.Count == 0 && !_busy)
+{
+    <p class="muted">No documents. <a href="/index">Index a PDF</a>.</p>
+}
+else
+{
+    <table class="table">
+        <thead><tr><th>File</th><th>Chunks</th><th>Pages</th><th>Version</th><th>documentId</th><th></th></tr></thead>
+        <tbody>
+            @foreach (var d in _docs)
+            {
+                <tr>
+                    <td>@(d.FileName ?? "—")</td>
+                    <td>@d.ChunkCount</td>
+                    <td>@(d.PageCount?.ToString() ?? "—")</td>
+                    <td>@d.DocumentVersion</td>
+                    <td><code>@d.DocumentId</code></td>
+                    <td><button class="btn danger" @onclick="() => Delete(d.DocumentId)" disabled="@_busy">Delete</button></td>
+                </tr>
+            }
+        </tbody>
+    </table>
+}
+
+@code {
+    private List<DocumentInfo> _docs = new();
+    private bool _busy;
+    private string? _error;
+
+    protected override Task OnInitializedAsync() => Load();
+
+    private async Task Load()
+    {
+        _busy = true; _error = null;
+        try { _docs = await Api.ListDocumentsAsync(); }
+        catch (Exception ex) { _error = ex.Message; }
+        finally { _busy = false; }
+    }
+
+    private async Task Delete(string documentId)
+    {
+        _busy = true; _error = null;
+        try { await Api.DeleteDocumentAsync(documentId); await Load(); }
+        catch (Exception ex) { _error = ex.Message; _busy = false; }
+    }
+}

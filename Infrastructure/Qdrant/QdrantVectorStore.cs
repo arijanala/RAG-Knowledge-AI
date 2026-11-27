@@ -1,0 +1,291 @@
+﻿using System.Net;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using RAG.Knowledge.AI.Domain;
+using RAG.Knowledge.AI.Options;
+using Microsoft.Extensions.Options;
+
+namespace RAG.Knowledge.AI.Infrastructure.Qdrant;
+
+public sealed class QdrantVectorStore : IVectorStore
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    private readonly HttpClient _http;
+    private readonly QdrantOptions _options;
+    private readonly SemaphoreSlim _ensureLock = new(1, 1);
+    private volatile bool _collectionReady;
+
+    public QdrantVectorStore(HttpClient http, IOptions<QdrantOptions> options)
+    {
+        _http = http;
+        _options = options.Value;
+    }
+
+    private string Collection => _options.CollectionName;
+
+    public async Task EnsureCollectionAsync(CancellationToken cancellationToken)
+    {
+        if (_collectionReady) return;
+        await _ensureLock.WaitAsync(cancellationToken);
+        try
+        {
+            if (_collectionReady) return;
+
+            var getResp = await _http.GetAsync($"/collections/{Collection}", cancellationToken);
+            if (getResp.IsSuccessStatusCode)
+            {
+                await VerifyCollectionAsync(getResp, cancellationToken);
+                await EnsurePayloadIndexesAsync(cancellationToken);
+                _collectionReady = true;
+                return;
+            }
+
+            if (getResp.StatusCode != HttpStatusCode.NotFound)
+                getResp.EnsureSuccessStatusCode();
+
+            var body = new JsonObject
+            {
+                ["vectors"] = new JsonObject
+                {
+                    ["size"] = _options.VectorSize,
+                    ["distance"] = _options.Distance
+                },
+                ["on_disk_payload"] = _options.OnDiskPayload
+            };
+
+            var createResp = await _http.PutAsJsonAsync($"/collections/{Collection}", body, Json, cancellationToken);
+            if (createResp.StatusCode != HttpStatusCode.Conflict) // 409: someone else created it
+                createResp.EnsureSuccessStatusCode();
+
+            await EnsurePayloadIndexesAsync(cancellationToken);
+            _collectionReady = true;
+        }
+        finally { _ensureLock.Release(); }
+    }
+
+    private async Task VerifyCollectionAsync(HttpResponseMessage getResp, CancellationToken cancellationToken)
+    {
+        var json = await getResp.Content.ReadFromJsonAsync<JsonNode>(Json, cancellationToken);
+        var vectors = json?["result"]?["config"]?["params"]?["vectors"];
+        if (vectors is JsonObject vo && vo.TryGetPropertyValue("size", out var sizeNode))
+        {
+            var size = sizeNode?.GetValue<int>() ?? -1;
+            if (size != _options.VectorSize)
+                throw new InvalidOperationException(
+                    $"Existing collection '{Collection}' has vector size {size}, expected {_options.VectorSize}. " +
+                    "Re-index into a model-versioned collection or drop it.");
+        }
+    }
+
+    private async Task EnsurePayloadIndexesAsync(CancellationToken cancellationToken)
+    {
+        if (!_options.CreatePayloadIndexes) return;
+
+        foreach (var field in _options.PayloadIndexes)
+        {
+            var schema = field switch
+            {
+                "pageNumber" or "chunkIndex" or "documentVersion" => "integer",
+                _ => "keyword"
+            };
+            var body = new JsonObject { ["field_name"] = field, ["field_schema"] = schema };
+            var resp = await _http.PutAsJsonAsync($"/collections/{Collection}/index", body, Json, cancellationToken);
+            // tolerate "already exists"
+            if (!resp.IsSuccessStatusCode && resp.StatusCode != HttpStatusCode.Conflict)
+            {
+                // Qdrant returns 200 even if already present in most versions; ignore soft failures here
+            }
+        }
+    }
+
+    public async Task UpsertAsync(IReadOnlyList<StoredPoint> points, CancellationToken cancellationToken)
+    {
+        if (points.Count == 0) return;
+        await EnsureCollectionAsync(cancellationToken);
+
+        var arr = new JsonArray();
+        foreach (var p in points)
+        {
+            var payload = new JsonObject();
+            foreach (var kv in p.Payload) payload[kv.Key] = ToJsonNode(kv.Value);
+            arr.Add(new JsonObject
+            {
+                ["id"] = p.Id.ToString(),
+                ["vector"] = JsonSerializer.SerializeToNode(p.Vector, Json),
+                ["payload"] = payload
+            });
+        }
+
+        var body = new JsonObject { ["points"] = arr };
+        var wait = _options.WaitForResult ? "true" : "false";
+        var resp = await _http.PutAsJsonAsync($"/collections/{Collection}/points?wait={wait}", body, Json, cancellationToken);
+        resp.EnsureSuccessStatusCode();
+
+        if (_options.WaitForResult)
+        {
+            var json = await resp.Content.ReadFromJsonAsync<JsonNode>(Json, cancellationToken);
+            var status = json?["result"]?["status"]?.GetValue<string>();
+            var acknowledged = json?["result"]?["acknowledged"]?.GetValue<bool>() ?? true;
+            var topStatus = json?["status"]?.GetValue<string>();
+            if (!acknowledged || (topStatus != null && topStatus != "ok") ||
+                (status != null && status != "acknowledged" && status != "completed"))
+                throw new InvalidOperationException($"Qdrant upsert not acknowledged: status={status} acknowledged={acknowledged}.");
+        }
+    }
+
+    public async Task<List<RetrievedChunk>> SearchAsync(VectorQuery query, CancellationToken cancellationToken)
+    {
+        await EnsureCollectionAsync(cancellationToken);
+
+        var body = new JsonObject
+        {
+            ["query"] = JsonSerializer.SerializeToNode(query.Vector, Json),
+            ["limit"] = query.Limit,
+            ["with_payload"] = query.WithPayload,
+            ["with_vector"] = query.WithVector
+        };
+
+        if (query.ScoreThreshold > 0) body["score_threshold"] = query.ScoreThreshold;
+
+        var filter = BuildFilter(query.DocumentId, query.TenantId, query.FileName);
+        if (filter != null) body["filter"] = filter;
+
+        var resp = await _http.PostAsJsonAsync($"/collections/{Collection}/points/query", body, Json, cancellationToken);
+        resp.EnsureSuccessStatusCode();
+
+        var json = await resp.Content.ReadFromJsonAsync<JsonNode>(Json, cancellationToken);
+        var points = json?["result"]?["points"]?.AsArray();
+        if (points == null)
+            throw new InvalidOperationException("Qdrant did not return result.points.");
+
+        var list = new List<RetrievedChunk>();
+        foreach (var p in points)
+        {
+            if (p == null) continue;
+            var payload = p["payload"];
+            list.Add(new RetrievedChunk(
+                Id: p["id"]?.ToString(),
+                Score: p["score"]?.GetValue<double>() ?? 0.0,
+                DocumentId: Str(payload, "documentId"),
+                FileName: Str(payload, "fileName"),
+                ChunkIndex: Int(payload, "chunkIndex"),
+                PageNumber: Int(payload, "pageNumber"),
+                Text: Str(payload, "text"),
+                TenantId: Str(payload, "tenantId")));
+        }
+        return list;
+    }
+
+    public async Task<long> DeleteDocumentAsync(string documentId, string? tenantId, CancellationToken cancellationToken)
+    {
+        await EnsureCollectionAsync(cancellationToken);
+
+        // count first for reporting
+        long countBefore = 0;
+        try
+        {
+            var countBody = new JsonObject { ["filter"] = BuildFilter(documentId, tenantId, null)!, ["exact"] = true };
+            var countResp = await _http.PostAsJsonAsync($"/collections/{Collection}/points/count", countBody, Json, cancellationToken);
+            if (countResp.IsSuccessStatusCode)
+            {
+                var cj = await countResp.Content.ReadFromJsonAsync<JsonNode>(Json, cancellationToken);
+                countBefore = cj?["result"]?["count"]?.GetValue<long>() ?? 0;
+            }
+        }
+        catch { /* best effort */ }
+
+        var body = new JsonObject { ["filter"] = BuildFilter(documentId, tenantId, null)! };
+        var resp = await _http.PostAsJsonAsync($"/collections/{Collection}/points/delete?wait=true", body, Json, cancellationToken);
+        resp.EnsureSuccessStatusCode();
+        return countBefore;
+    }
+
+    public async Task<List<DocumentInfo>> ListDocumentsAsync(string? tenantId, CancellationToken cancellationToken)
+    {
+        await EnsureCollectionAsync(cancellationToken);
+
+        var docs = new Dictionary<string, DocumentInfo>();
+        string? offset = null;
+
+        do
+        {
+            var body = new JsonObject { ["limit"] = 256, ["with_payload"] = true, ["with_vector"] = false };
+            if (offset != null) body["offset"] = offset;
+            if (tenantId != null)
+                body["filter"] = new JsonObject { ["must"] = new JsonArray { new JsonObject { ["key"] = "tenantId", ["match"] = new JsonObject { ["value"] = tenantId } } } };
+
+            var resp = await _http.PostAsJsonAsync($"/collections/{Collection}/points/scroll", body, Json, cancellationToken);
+            resp.EnsureSuccessStatusCode();
+            var json = await resp.Content.ReadFromJsonAsync<JsonNode>(Json, cancellationToken);
+            var result = json?["result"];
+            var points = result?["points"]?.AsArray() ?? new JsonArray();
+            foreach (var p in points)
+            {
+                var payload = p?["payload"];
+                var docId = Str(payload, "documentId");
+                if (docId == null) continue;
+                if (!docs.TryGetValue(docId, out var existing))
+                {
+                    docs[docId] = new DocumentInfo(
+                        docId,
+                        Str(payload, "fileName"),
+                        1,
+                        Int(payload, "pageNumber"),
+                        Str(payload, "documentHash"),
+                        Int(payload, "documentVersion") ?? 1,
+                        Str(payload, "tenantId"));
+                }
+                else docs[docId] = existing with { ChunkCount = existing.ChunkCount + 1 };
+            }
+            offset = result?["next_page_offset"]?.ToString();
+        } while (!string.IsNullOrEmpty(offset));
+
+        return docs.Values.OrderBy(d => d.FileName).ToList();
+    }
+
+    public async Task<DocumentInfo?> GetDocumentAsync(string documentId, string? tenantId, CancellationToken cancellationToken)
+    {
+        var all = await ListDocumentsAsync(tenantId, cancellationToken);
+        return all.FirstOrDefault(d => d.DocumentId == documentId);
+    }
+
+    private static JsonObject? BuildFilter(string? documentId, string? tenantId, string? fileName)
+    {
+        var must = new JsonArray();
+        if (!string.IsNullOrWhiteSpace(documentId))
+            must.Add(new JsonObject { ["key"] = "documentId", ["match"] = new JsonObject { ["value"] = documentId } });
+        if (!string.IsNullOrWhiteSpace(tenantId))
+            must.Add(new JsonObject { ["key"] = "tenantId", ["match"] = new JsonObject { ["value"] = tenantId } });
+        if (!string.IsNullOrWhiteSpace(fileName))
+            must.Add(new JsonObject { ["key"] = "fileName", ["match"] = new JsonObject { ["value"] = fileName } });
+        if (must.Count == 0) return null;
+        return new JsonObject { ["must"] = must };
+    }
+
+    private static JsonNode? ToJsonNode(object? value) => value switch
+    {
+        null => null,
+        string s => s,
+        bool b => b,
+        int i => i,
+        long l => l,
+        double d => d,
+        float f => f,
+        Guid g => g.ToString(),
+        _ => JsonSerializer.SerializeToNode(value, Json)
+    };
+
+    private static string? Str(JsonNode? node, string name) =>
+        node?[name] is { } v && v.GetValueKind() == JsonValueKind.String ? v.GetValue<string>() : null;
+
+    private static int? Int(JsonNode? node, string name)
+    {
+        var v = node?[name];
+        if (v == null) return null;
+        try { return v.GetValue<int>(); } catch { return null; }
+    }
+}
