@@ -6,6 +6,7 @@ using RAG.Knowledge.AI.Endpoints;
 using RAG.Knowledge.AI.Infrastructure.Background;
 using RAG.Knowledge.AI.Infrastructure.Caching;
 using RAG.Knowledge.AI.Infrastructure.Chunking;
+using RAG.Knowledge.AI.Infrastructure.Documents;
 using RAG.Knowledge.AI.Infrastructure.ExceptionHandling;
 using RAG.Knowledge.AI.Infrastructure.HealthChecks;
 using RAG.Knowledge.AI.Infrastructure.OpenCode;
@@ -39,6 +40,7 @@ RegisterOptions<ChunkingOptions>(ChunkingOptions.SectionName);
 RegisterOptions<RetrievalOptions>(RetrievalOptions.SectionName);
 RegisterOptions<RagOptions>(RagOptions.SectionName);
 RegisterOptions<PdfOptions>(PdfOptions.SectionName);
+RegisterOptions<DocumentStoreOptions>(DocumentStoreOptions.SectionName);
 RegisterOptions<ResilienceOptions>(ResilienceOptions.SectionName);
 RegisterOptions<RateLimitingOptions>(RateLimitingOptions.SectionName);
 
@@ -90,6 +92,7 @@ builder.Services.AddHybridCache();
 // Domain services
 builder.Services.AddSingleton<IPdfTextExtractor, PdfPigTextExtractor>();
 builder.Services.AddSingleton<IPdfValidator, PdfValidator>();
+builder.Services.AddSingleton<IDocumentBlobStore, LocalDocumentBlobStore>();
 builder.Services.AddSingleton<ITokenCounter, ApproxTokenCounter>();
 builder.Services.AddSingleton<ITextChunker, TokenTextChunker>();
 builder.Services.AddSingleton<IPromptTemplate, RagPromptTemplate>();

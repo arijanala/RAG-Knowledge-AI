@@ -2,6 +2,7 @@
 using RAG.Knowledge.AI.Contracts;
 using RAG.Knowledge.AI.Domain;
 using RAG.Knowledge.AI.Infrastructure.Chunking;
+using RAG.Knowledge.AI.Infrastructure.Documents;
 using RAG.Knowledge.AI.Infrastructure.OpenCode;
 using RAG.Knowledge.AI.Infrastructure.Prompts;
 using RAG.Knowledge.AI.Infrastructure.Qdrant;
@@ -168,8 +169,15 @@ public sealed class RagService : IRagService
                     .Select((chunk, i) => (Chunk: chunk, Source: i + 1))
                     .Where(x => cited.Contains(x.Source))
                     .Select(x => new CitationDto(
-                        x.Chunk.DocumentId, x.Chunk.FileName, x.Chunk.PageNumber, x.Chunk.ChunkIndex,
-                        Math.Round(x.Chunk.Score, 6), null))
+                        DocumentId: x.Chunk.DocumentId,
+                        FileName: x.Chunk.FileName,
+                        PageNumber: x.Chunk.PageNumber,
+                        ChunkIndex: x.Chunk.ChunkIndex,
+                        Score: Math.Round(x.Chunk.Score, 6),
+                        Text: Excerpt(x.Chunk.Text, 240),
+                        SourceUrl: CitationUrlBuilder.Build(
+                            x.Chunk.DocumentId, x.Chunk.PageNumber, x.Chunk.ChunkIndex, x.Chunk.Text),
+                        SourceNumber: x.Source))
                     .ToList();
             }
         }
@@ -223,6 +231,13 @@ public sealed class RagService : IRagService
         }
 
         return (blocks, included);
+    }
+
+    private static string? Excerpt(string? text, int maxChars)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var normalized = string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        return normalized.Length <= maxChars ? normalized : normalized[..maxChars] + "…";
     }
 
     private string TruncateToTokens(string text, int maxTokens)

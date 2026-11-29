@@ -5,6 +5,7 @@ using RAG.Knowledge.AI.Application;
 using RAG.Knowledge.AI.Contracts;
 using RAG.Knowledge.AI.Domain;
 using RAG.Knowledge.AI.Infrastructure.Chunking;
+using RAG.Knowledge.AI.Infrastructure.Documents;
 using RAG.Knowledge.AI.Infrastructure.OpenCode;
 using RAG.Knowledge.AI.Infrastructure.Prompts;
 using RAG.Knowledge.AI.Infrastructure.Qdrant;
@@ -25,6 +26,9 @@ public class ProductionHardeningTests
         Assert.Equal(AnswerStatus.Answered, response.Status);
         Assert.Equal(1, chat.CallCount);
         Assert.Single(response.Citations!);
+        Assert.Equal(1, response.Citations![0].SourceNumber);
+        Assert.NotNull(response.Citations![0].SourceUrl);
+        Assert.Contains("page=1", response.Citations![0].SourceUrl!, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -127,6 +131,50 @@ public class ProductionHardeningTests
         Assert.Contains("&lt;script&gt;", prompt);
         Assert.DoesNotContain("<script>", prompt);
         Assert.True(prompt.IndexOf("Rules", StringComparison.Ordinal) > prompt.IndexOf("</evidence>", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void CitationUrl_EncodesDocumentAndQuote()
+    {
+        var url = CitationUrlBuilder.Build("doc/1", 4, 7, "hello world & <tags>");
+
+        Assert.NotNull(url);
+        Assert.StartsWith("/api/v1/documents/doc%2F1/file?", url!, StringComparison.Ordinal);
+        Assert.Contains("page=4", url!, StringComparison.Ordinal);
+        Assert.Contains("chunk=7", url!, StringComparison.Ordinal);
+        Assert.Contains("quote=", url!, StringComparison.Ordinal);
+        Assert.DoesNotContain("<tags>", url!, StringComparison.Ordinal);
+        Assert.Null(CitationUrlBuilder.Build(null, 1, 1, "x"));
+    }
+
+    [Fact]
+    public async Task BlobStore_RoundTripsAndDeletesSources()
+    {
+        var root = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "rag-blobs-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new LocalDocumentBlobStore(root);
+            var bytes = new byte[] { 1, 2, 3, 4 };
+
+            await store.SaveAsync("doc-1", "tenant-a", "../../evil.pdf", "application/pdf", 2, bytes, CancellationToken.None);
+
+            var stored = await store.ReadAsync("doc-1", "tenant-a", CancellationToken.None);
+            Assert.NotNull(stored);
+            Assert.Equal(bytes, stored!.Bytes);
+            Assert.Equal("evil.pdf", stored.FileName);
+            Assert.Equal(2, stored.DocumentVersion);
+
+            // Tenant isolation and no client-controlled path components.
+            Assert.Null(await store.ReadAsync("doc-1", "tenant-b", CancellationToken.None));
+            Assert.DoesNotContain("evil.pdf", System.IO.Path.GetFileName(Directory.GetFiles(root)[0]), StringComparison.Ordinal);
+
+            Assert.True(await store.DeleteAsync("doc-1", "tenant-a", CancellationToken.None));
+            Assert.Null(await store.ReadAsync("doc-1", "tenant-a", CancellationToken.None));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
     }
 
     private static void AssertInvalid(object options)

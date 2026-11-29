@@ -31,6 +31,7 @@ Hardening already applied in this revision:
 - Config values are validated at startup; query/system-prompt lengths, score thresholds, uploads, preview size, and the async indexing queue are bounded.
 - Rate limiting is partitioned by client IP with `Retry-After`; CORS uses an explicit allowlist; error responses no longer expose internal exception text.
 - Container runs as a non-root user with a liveness probe on `/live`; development scripts bind Qdrant to loopback.
+- Indexing now retains the source PDF so inline citations are real links that open the viewer at the cited page and highlight the supporting passage.
 
 ## 1. Architecture
 
@@ -223,6 +224,7 @@ All API routes below are prefixed with `/api/v1`.
 | `POST` | `/documents/index/async` | Queue a PDF for background indexing |
 | `POST` | `/documents/search` | Retrieve similar document chunks |
 | `POST` | `/documents/ask` | Retrieve passages and generate an answer using OpenCode CLI |
+| `GET` | `/documents/{documentId}/file` | Stream the retained source PDF (supports HTTP range) |
 
 PDF endpoints accept a multipart form upload with the field name `file`.
 
@@ -296,9 +298,28 @@ The RAG endpoint:
 2. Retrieves the most relevant chunks from Qdrant.
 3. Builds a context containing the retrieved passages and source metadata.
 4. Sends the question and context to `opencode/big-pickle` through `opencode.exe run --format json`.
-5. Returns the generated answer, retrieved sources, and performance measurements.
+5. Returns the generated answer, retrieved sources (with deep links), and performance measurements.
 
 The current RAG generation configuration uses OpenCode CLI, enables thinking (`OpenCode:Think=true`), applies no token generation limit, and sets `OpenCode:Temperature=0.1` (not applied to `opencode.exe`). `OpenCodeChatClient.ChatResult` exposes `DoneReason`/`Truncated`, currently `stop`/`false`; `/documents/ask` `AskResponse` does not include `doneReason`/`truncated`.
+
+### 8.4 Clickable source citations
+
+`AskResponse.Citations` now includes `sourceNumber`, `sourceUrl`, and a short `text` excerpt. The Ask page renders each `[Source N, p. X]` in the answer as a link to:
+
+```
+/viewer?documentId=<id>&page=<page>&chunk=<index>&quote=<passage>&fileName=<name>
+```
+
+The viewer fetches `/api/v1/documents/{id}/file`, renders the cited page with pdf.js, and highlights the passage. If pdf.js cannot be loaded (for example, no internet access), it falls back to the browser's native PDF viewer with `#page=N`.
+
+Storage details:
+
+- Source PDFs are written to `DocumentStore:RootPath` (`App_Data/documents` by default, relative to the content root), keyed by a SHA-256 hash of `tenantId + documentId` — client filenames never become paths.
+- Writes are atomic (temp file + replace) and per-document serialized; delete/reindex replaces or removes the blob.
+- A failed blob save rolls back the vector upsert, so responses never advertise a dead link.
+- Documents indexed before this change have no stored source; re-upload them to enable links. `/documents/{id}/file` returns `SOURCE_NOT_STORED` in that case.
+- Set `DocumentStore:Enabled=false` to skip retention entirely.
+- In production, mount `App_Data` on a persistent volume (or replace `IDocumentBlobStore` with object storage) and apply the same auth/tenant checks as the rest of the API.
 
 ## 9. Verified indexing result
 
@@ -387,7 +408,8 @@ Before `git add .`, inspect `git status` and confirm that the CV PDF, secrets, g
 - **Embeddings are not learned embeddings.** `HashingEmbeddingGenerator` uses deterministic FNV-1a bag-of-words + char trigrams, token weight `1.0`, trigram weight `0.3`, signed hashing, L2 normalization, `Qdrant:VectorSize=768`, cosine. No Ollama `nomic-embed-text`, no OpenCode embedding model. Retrieval quality depends on chunk boundaries, hashing collisions, chunking, `ScoreThreshold`, `DefaultLimit`/`MaxLimit`, `MaxContextTokens`, and `Hybrid`/`Rerank` settings. `Rerank=true` is not applied in `RagService`.
 - **OpenCode generation limits are CLI/provider limits, not Ollama `num_predict`.** `OpenCode:Think=true` applies to `/ask` (RAG) only; `/chat` deliberately runs without `--thinking` to reduce latency. No `num_predict`/`num_ctx` CLI flags and no enforced output-token cap. `OpenCode:MaxQueryLength=8000` is enforced by `/chat` and `/documents/*`; client-supplied generation parameters are clamped server-side. `OpenCode:NumPredict`/`NumCtx`/`Temperature` are API-compatibility fields not applied by the CLI. Token counts in responses are estimates when the CLI reports none. Provider/cloud rate limits and context limits still apply. `OpenCodeChatClient` reports `Truncated=false`, `DoneReason="stop"`; `MaxOutputChars=200_000`, `OpenCode:Timeout=00:02:00`, `OpenCode:MaxConcurrency` (process gate), `FallbackModel`, output-kill/timeout still apply. `ReasoningStripper` strips chain-of-thought from final output.
 - **RAG prompt still constrains output style.** `Rag:SystemPrompt` asks concise evidence-based answers, `Rag:NumPredict` is not applied; `Rag:MaxContextTokens` is now reserved against the system prompt and question before packing evidence. `Rag:CitationStyle` is a display hint only. Untrusted text is escaped and delimited, with the "treat as data" rules repeated last in the user prompt. Input limits: `OpenCode:MaxQueryLength`, `Retrieval:MaxLimit`, score threshold `[0,1]`, `Pdf:MaxFileSizeMb`, `Pdf:MaxPages`, `Chunking:MaxChunks`, upload `32 MB`, bounded async queue, per-client `RateLimiting`, and explicit CORS allowlist.
-- **Document re-indexing:** `DocumentId` is stable `StableGuid.FromName("doc:{tenantId}:{fileName}")`, independent of `documentHash`; explicit `DocumentId` overrides. `/documents/index` reindexes (`Reindex=true`, predelete + rollback) same `documentId`. A failed pre-delete now aborts instead of leaving stale chunks; delete+upsert is serialized per document; rollback uses a non-cancelled token. `documentHash` covers the emitted chunks plus chunking settings. Point IDs remain `{documentId}:{chunkIndex}` (tenant is **not** part of the point ID — changing it requires a reindex). Atomicity is “atomic-ish”, not transactional. `tenantId` filtering is client-supplied and the UI passes `null`.
+- **Document re-indexing:** `DocumentId` is stable `StableGuid.FromName("doc:{tenantId}:{fileName}")`, independent of `documentHash`; explicit `DocumentId` overrides. `/documents/index` reindexes (`Reindex=true`, predelete + rollback) same `documentId`. A failed pre-delete now aborts instead of leaving stale chunks; delete+upsert is serialized per document; rollback uses a non-cancelled token. `documentHash` covers the emitted chunks plus chunking settings. Point IDs remain `{documentId}:{chunkIndex}` (tenant is **not** part of the point ID — changing it requires a reindex). Atomicity is “atomic-ish”, not transactional. `tenantId` filtering is client-supplied and the UI passes `null`. Source PDF blobs are replaced atomically on reindex and removed on delete.
+- The viewer loads pdf.js from a public CDN; offline deployments should vendor `pdf.min.js`/`pdf.worker.min.js` under `wwwroot` and update `wwwroot/js/pdf-viewer.js`, or rely on the built-in native-viewer fallback.
 - PDF text extraction can contain encoding or spacing artifacts; scanned PDFs need OCR (`Pdf:OcrFallback` exists but OCR not implemented).
 - Similarity scores are not calibrated confidence; source passages are returned, not guaranteed citation correctness.
 - **Multi-file/folder UI:** `/index` supports PDF file(s) + folder via `webkitdirectory`, sequential `POST /documents/index`; **C# `/documents/index` API remains single-file `IFormFile file`**; preview UI previews all selected; `/documents/preview` API remains single-file. `/documents/index/async` remains single-file. Per-file `20 MB` UI cap; total request `32 MB`.
@@ -405,3 +427,4 @@ Possible next engineering tasks:
 8. Add authentication, remove/adjust `MaxQueryLength`/input-size/rate-limit settings for production.
 9. Add Docker Compose for repeatable API + Qdrant startup; install `@opencode/cli`, `opencode auth login`, set `OPENCODE_CLI_PATH`, `Qdrant__BaseUrl`, `App__ApiBaseUrl`.
 10. Review production `Rag:SystemPrompt`, `ReasoningStripper`, output token/thinking policy.
+11. Replace `LocalDocumentBlobStore` with object storage (and add auth/tenant checks on `/documents/{id}/file`); vendor pdf.js for offline viewers.

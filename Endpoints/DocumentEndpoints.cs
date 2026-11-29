@@ -2,6 +2,7 @@
 using RAG.Knowledge.AI.Contracts;
 using RAG.Knowledge.AI.Domain;
 using RAG.Knowledge.AI.Infrastructure.Background;
+using RAG.Knowledge.AI.Infrastructure.Documents;
 using RAG.Knowledge.AI.Infrastructure.Pdf;
 using RAG.Knowledge.AI.Options;
 using RAG.Knowledge.AI.Infrastructure.Qdrant;
@@ -144,6 +145,34 @@ public static class DocumentEndpoints
             return Results.Ok(response);
         });
 
+        // ---------------- Source PDF for citation deep links ----------------
+        docs.MapGet("/{documentId}/file", async (
+            string documentId,
+            IDocumentBlobStore blobs,
+            IVectorStore store,
+            CancellationToken cancellationToken) =>
+        {
+            if (string.IsNullOrWhiteSpace(documentId) || documentId.Length > 200)
+                return Results.ValidationProblem(new Dictionary<string, string[]> { ["documentId"] = new[] { "Invalid document id." } });
+
+            var stored = await blobs.ReadAsync(documentId, null, cancellationToken);
+            if (stored is null)
+            {
+                var known = await store.GetDocumentAsync(documentId, null, cancellationToken);
+                return Results.NotFound(new
+                {
+                    error = known is null ? "Unknown document." : "Source PDF was not retained; re-index the document to enable source links.",
+                    code = known is null ? "DOCUMENT_NOT_FOUND" : "SOURCE_NOT_STORED"
+                });
+            }
+
+            return Results.File(
+                stored.Bytes,
+                stored.ContentType,
+                fileDownloadName: stored.FileName,
+                enableRangeProcessing: true);
+        });
+
         // ---------------- Delete document ----------------
         docs.MapDelete("/{documentId}", async (
             string documentId,
@@ -186,7 +215,13 @@ public static class DocumentEndpoints
     }
 
     private static string SafeFileName(string? fileName)
-        => Path.GetFileName((fileName ?? "upload.pdf").Replace('\\', '/').Replace('/', '_'));
+    {
+        var name = Path.GetFileName((fileName ?? "upload.pdf").Replace('\\', '/').Replace('/', '_'));
+        foreach (var invalid in Path.GetInvalidFileNameChars())
+            name = name.Replace(invalid, '_');
+        name = name.Trim().TrimStart('.', '_');
+        return string.IsNullOrWhiteSpace(name) ? "upload.pdf" : name;
+    }
 
     private static IndexResponse ToIndexResponse(IndexOutcome o) => new(
         Message: "Document indexed successfully.",

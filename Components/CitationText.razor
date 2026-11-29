@@ -1,0 +1,65 @@
+@using System.Globalization
+@using System.Text.RegularExpressions
+
+@* Renders the answer as text plus real <a> elements. Never uses MarkupString. *@
+<div class="prose">
+    @foreach (var segment in _segments)
+    {
+        if (segment.Url is not null)
+        {
+            <a class="citation" href="@segment.Url" target="_blank" rel="noopener noreferrer"
+               title="@segment.Title">@segment.Text</a>
+        }
+        else
+        {
+            <text>@segment.Text</text>
+        }
+    }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public string? Text { get; set; }
+    [Parameter] public IReadOnlyList<CitationDto>? Citations { get; set; }
+
+    private static readonly Regex CitationRegex = new(
+        @"\[Source\s+(\d+)(?:\s*,[^\]]*)?\]",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(200));
+
+    private IReadOnlyList<Segment> _segments = Array.Empty<Segment>();
+
+    protected override void OnParametersSet() => _segments = BuildSegments();
+
+    private IReadOnlyList<Segment> BuildSegments()
+    {
+        var text = Text ?? string.Empty;
+        var citations = Citations ?? Array.Empty<CitationDto>();
+        var segments = new List<Segment>();
+        var position = 0;
+
+        foreach (Match match in CitationRegex.Matches(text))
+        {
+            if (match.Index > position)
+                segments.Add(new Segment(text[position..match.Index], null, null));
+
+            var number = int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
+            var citation = citations.FirstOrDefault(c => c.SourceNumber == number);
+            var url = citation?.SourceUrl;
+
+            segments.Add(url is null
+                ? new Segment(match.Value, null, null)
+                : new Segment(match.Value + " \u2197", url,
+                    $"Open {(citation!.FileName ?? "source")}" +
+                    (citation.PageNumber is { } page ? $", page {page}" : string.Empty)));
+
+            position = match.Index + match.Length;
+        }
+
+        if (position < text.Length)
+            segments.Add(new Segment(text[position..], null, null));
+
+        return segments;
+    }
+
+    private sealed record Segment(string Text, string? Url, string? Title);
+}

@@ -4,7 +4,7 @@
 <PageTitle>Ask</PageTitle>
 
 <h1>Ask your documents</h1>
-<p class="muted">Retrieval + OpenCode answer. Inline <code>[Source N, p. X]</code> citations. Answer fields: <code>answer, status, model, performance</code>.</p>
+<p class="muted">Retrieval + OpenCode answer. Inline <code>[Source N, p. X]</code> citations become links that open the source PDF at the cited page and text.</p>
 
 <div class="form">
     <textarea @bind="_query" @bind:event="oninput" placeholder="What cloud experience does the candidate have?" rows="3" disabled="@_busy"></textarea>
@@ -29,8 +29,32 @@
 {
     <section class="answer">
         <div class="row"><h3>Answer</h3><span class="badge @StatusClass(_response.Status)">@_response.Status</span></div>
-        <div class="prose">@_response.Answer</div>
+        <CitationText Text="@_response.Answer" Citations="@_response.Citations" />
         @if (_response.Notice is not null) { <div class="alert info">@_response.Notice</div> }
+
+        @if (_response.Citations is { Count: > 0 })
+        {
+            <h4>Sources</h4>
+            <ol class="source-list">
+                @foreach (var citation in _response.Citations)
+                {
+                    <li>
+                        @if (citation.SourceUrl is not null)
+                        {
+                            <a href="@citation.SourceUrl" target="_blank" rel="noopener noreferrer">
+                                @(citation.FileName ?? "Document") @(citation.PageNumber is { } citedPage ? $"· p. {citedPage}" : "")
+                            </a>
+                        }
+                        else
+                        {
+                            <span>@(citation.FileName ?? "Document") @(citation.PageNumber is { } citedPage2 ? $"· p. {citedPage2}" : "")</span>
+                        }
+                        <span class="muted">· score @citation.Score.ToString("0.000")</span>
+                        @if (citation.Text is not null) { <div class="source-excerpt">@citation.Text</div> }
+                    </li>
+                }
+            </ol>
+        }
         @if (_response.Performance is { } p)
         {
             <div class="meta">

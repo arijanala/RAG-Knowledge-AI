@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using RAG.Knowledge.AI.Common;
 using RAG.Knowledge.AI.Infrastructure.Chunking;
+using RAG.Knowledge.AI.Infrastructure.Documents;
 using RAG.Knowledge.AI.Infrastructure.OpenCode;
 using RAG.Knowledge.AI.Infrastructure.Pdf;
 using RAG.Knowledge.AI.Infrastructure.Qdrant;
@@ -21,6 +22,8 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
     private readonly ITextChunker _chunker;
     private readonly IEmbeddingGenerator _embeddings;
     private readonly IVectorStore _store;
+    private readonly IDocumentBlobStore _blobs;
+    private readonly bool _storeSources;
     private readonly OpenCodeOptions _openCode;
     private readonly QdrantOptions _qdrant;
     private readonly ChunkingOptions _chunking;
@@ -32,16 +35,20 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
         ITextChunker chunker,
         IEmbeddingGenerator embeddings,
         IVectorStore store,
+        IDocumentBlobStore blobs,
         IOptions<OpenCodeOptions> openCode,
         IOptions<QdrantOptions> qdrant,
         IOptions<ChunkingOptions> chunking,
         IOptions<PdfOptions> pdfOptions,
+        IOptions<DocumentStoreOptions> documentStore,
         ILogger<DocumentIngestionService> log)
     {
         _pdf = pdf;
         _chunker = chunker;
         _embeddings = embeddings;
         _store = store;
+        _blobs = blobs;
+        _storeSources = documentStore.Value.Enabled;
         _openCode = openCode.Value;
         _qdrant = qdrant.Value;
         _chunking = chunking.Value;
@@ -59,8 +66,13 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
 
         try
         {
-            // 1. Extract cleaned pages (CPU-bound: keep it off the request thread).
-            var content = await Task.Run(() => _pdf.Extract(request.PdfStream, request.MaxPages), cancellationToken);
+            // 1. Buffer the source once: extraction consumes the stream, but we also need
+            //    the original bytes so citations can link to a viewable PDF.
+            var pdfBytes = await ReadBoundedAsync(request.PdfStream, _pdfOptions.MaxFileSizeMb, cancellationToken);
+
+            // CPU-bound extraction, kept off the request thread.
+            using var pdfStream = new MemoryStream(pdfBytes, writable: false);
+            var content = await Task.Run(() => _pdf.Extract(pdfStream, request.MaxPages), cancellationToken);
             if (content.Pages.Count == 0)
                 return Result<IndexOutcome>.Failure("No extractable text was found in the PDF.", ResultErrorKind.Validation);
 
@@ -147,12 +159,23 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
             try
             {
                 await Task.WhenAll(tasks);
+
+                // Save the source only after vectors are live. A failed save is a failed index,
+                // so no response can advertise a citation link that leads nowhere.
+                if (_storeSources)
+                    await _blobs.SaveAsync(documentId, request.TenantId, fileName, request.ContentType,
+                        request.DocumentVersion, pdfBytes, CancellationToken.None);
             }
             catch
             {
                 // Compensating cleanup must not reuse a token that was just cancelled.
                 try { await _store.DeleteDocumentAsync(documentId, request.TenantId, CancellationToken.None); }
                 catch (Exception ex) { _log.LogWarning(ex, "Rollback delete for {DocumentId} failed.", documentId); }
+                if (_storeSources)
+                {
+                    try { await _blobs.DeleteAsync(documentId, request.TenantId, CancellationToken.None); }
+                    catch (Exception ex) { _log.LogWarning(ex, "Rollback source delete for {DocumentId} failed.", documentId); }
+                }
                 throw;
             }
 
@@ -181,8 +204,32 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
         }
     }
 
-    public Task<long> DeleteDocumentAsync(string documentId, string? tenantId, CancellationToken cancellationToken)
-        => _store.DeleteDocumentAsync(documentId, tenantId, cancellationToken);
+    public async Task<long> DeleteDocumentAsync(string documentId, string? tenantId, CancellationToken cancellationToken)
+    {
+        var deleted = await _store.DeleteDocumentAsync(documentId, tenantId, cancellationToken);
+        if (_storeSources)
+        {
+            // Also clean up orphaned blobs when vector deletion reported nothing.
+            try { await _blobs.DeleteAsync(documentId, tenantId, CancellationToken.None); }
+            catch (Exception ex) { _log.LogWarning(ex, "Source cleanup for {DocumentId} failed.", documentId); }
+        }
+        return deleted;
+    }
+
+    private static async Task<byte[]> ReadBoundedAsync(Stream stream, int maxFileSizeMb, CancellationToken cancellationToken)
+    {
+        var limit = Math.Max(1, maxFileSizeMb) * 1024L * 1024L;
+        using var buffer = new MemoryStream();
+        var chunk = new byte[81920];
+        int read;
+        while ((read = await stream.ReadAsync(chunk, cancellationToken)) > 0)
+        {
+            if (buffer.Length + read > limit)
+                throw new InvalidDataException($"PDF exceeds the {maxFileSizeMb} MB limit.");
+            await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken);
+        }
+        return buffer.ToArray();
+    }
 
     private static ResultErrorKind Classify(Exception ex) => ex switch
     {
