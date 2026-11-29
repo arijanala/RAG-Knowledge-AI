@@ -438,32 +438,27 @@ Before `git add .`, inspect `git status` and confirm that the CV PDF, secrets, g
 
 ## 11. Current limitations and next development steps
 
-**Not inherited from Ollama.** There is no Ollama server, `qwen3:4b`, `nomic-embed-text`, or Ollama `num_predict`/`think=false` path in current code. These limitations apply to the current **OpenCode CLI + local BGE ONNX embeddings + Qdrant** implementation:
+This is still a local development setup, not a production deployment guide. Service/model/Qdrant settings are configuration (`OpenCode:*`, `Embedding:*`, `Qdrant:*`, `App:ApiBaseUrl`); authentication and secrets management are intentionally absent (see [Production readiness](#production-readiness-read-before-exposing-this-service)).
 
-- The current implementation is a local development setup; it is not yet a production deployment guide. Service URLs/model/Qdrant settings are configuration (`OpenCode:*`, `Qdrant:*`, `App:ApiBaseUrl`), not hard-coded; production auth/secrets are not included.
-- **Embeddings are local learned embeddings.** `BgeOnnxEmbeddingGenerator` runs `BAAI/bge-small-en-v1.5` int8 ONNX in-process, lowercases with the BERT WordPiece tokenizer, truncates at `Embedding:MaxTokenCount=512`, uses the upstream `[CLS]` pooling, and L2-normalizes to 384 dimensions. There is no Ollama embedding server and no OpenCode embedding model. Retrieval quality still depends on chunk boundaries, chunking, `ScoreThreshold`, `DefaultLimit`/`MaxLimit`, `MaxContextTokens`, and `Hybrid`/`Rerank` settings. `Hybrid=true` and `Rerank=true` are accepted but not applied.
-- **OpenCode generation limits are CLI/provider limits, not Ollama `num_predict`.** `OpenCode:Think=true` applies to `/ask` (RAG) only; `/chat` deliberately runs without `--thinking` to reduce latency. No `num_predict`/`num_ctx` CLI flags and no enforced output-token cap. `OpenCode:MaxQueryLength=8000` is enforced by `/chat` and `/documents/*`; client-supplied generation parameters are clamped server-side. `OpenCode:NumPredict`/`NumCtx`/`Temperature` are API-compatibility fields not applied by the CLI. Token counts in responses are estimates when the CLI reports none. Provider/cloud rate limits and context limits still apply. `OpenCodeChatClient` reports `Truncated=false`, `DoneReason="stop"`; `MaxOutputChars=200_000`, `OpenCode:Timeout=00:02:00`, `OpenCode:MaxConcurrency` (process gate), `FallbackModel`, output-kill/timeout still apply. `ReasoningStripper` strips chain-of-thought from final output.
-- **RAG prompt still constrains output style.** `Rag:SystemPrompt` asks concise evidence-based answers, `Rag:NumPredict` is not applied; `Rag:MaxContextTokens` is now reserved against the system prompt and question before packing evidence. `Rag:CitationStyle` is a display hint only. Untrusted text is escaped and delimited, with the "treat as data" rules repeated last in the user prompt. Input limits: `OpenCode:MaxQueryLength`, `Retrieval:MaxLimit`, score threshold `[0,1]`, `Pdf:MaxFileSizeMb`, `Pdf:MaxPages`, `Chunking:MaxChunks`, upload `32 MB`, bounded async queue, per-client `RateLimiting`, and explicit CORS allowlist.
-- **Document re-indexing:** `DocumentId` is stable `StableGuid.FromName("doc:{tenantId}:{fileName}")`, independent of `documentHash`; explicit `DocumentId` overrides. `/documents/index` reindexes (`Reindex=true`, predelete + rollback) same `documentId`. A failed pre-delete now aborts instead of leaving stale chunks; delete+upsert is serialized per document; rollback uses a non-cancelled token. `documentHash` covers the emitted chunks plus chunking settings. Point IDs remain `{documentId}:{chunkIndex}` (tenant is **not** part of the point ID — changing it requires a reindex). Atomicity is “atomic-ish”, not transactional. `tenantId` filtering is client-supplied and the UI passes `null`. Source PDF blobs are replaced atomically on reindex and removed on delete.
-- The viewer loads pdf.js from a public CDN; offline deployments should vendor `pdf.min.js`/`pdf.worker.min.js` under `wwwroot` and update `wwwroot/js/pdf-viewer.js`, or rely on the built-in native-viewer fallback.
-- PDF text extraction can contain encoding or spacing artifacts; scanned PDFs need OCR (`Pdf:OcrFallback` exists but OCR not implemented).
-- Similarity scores are not calibrated confidence; source passages are returned, not guaranteed citation correctness.
-- **Multi-file/folder UI:** `/index` supports PDF file(s) + folder via `webkitdirectory`, sequential `POST /documents/index`; **C# `/documents/index` API remains single-file `IFormFile file`**; preview UI previews all selected; `/documents/preview` API remains single-file. `/documents/index/async` remains single-file. Per-file `20 MB` UI cap; total request `32 MB`.
-- `Dockerfile` builds a non-root image with a `/live` health probe but does not install or authenticate `opencode`; Qdrant + OpenCode CLI must be reachable. `setup.*` only checks OpenCode, doesn't install/auth, and binds Qdrant to loopback. `App:ApiBaseUrl` must match the in-container port (set `App__ApiBaseUrl=http://localhost:8080`). `/openapi/v1.json` is mapped only in Development now.
+### Current limitations
 
-Possible next engineering tasks:
+- **Embeddings:** `BgeOnnxEmbeddingGenerator` runs `BAAI/bge-small-en-v1.5` int8 ONNX in-process: BERT WordPiece tokenizer, 512-token cap, `[CLS]` pooling, L2 normalization, 384 dimensions, stored in `knowledge_chunks_bge_small_en_v1_5`. Changing the embedder or vector size requires reindexing into a new collection. `Retrieval:Hybrid` and `Retrieval:Rerank` are accepted but not applied.
+- **Generation:** answers come from `opencode/big-pickle` through OpenCode CLI v2. `/ask` honors `OpenCode:Think`; `/chat` always runs without thinking. `NumPredict`/`NumCtx`/`Temperature` are API-compatibility fields not applied by the CLI, and there is no enforced output-token cap. Token counts are estimates when the CLI reports none; provider rate/context limits still apply. Timeouts, concurrency gating, fallback model, and output kill are enforced.
+- **Prompting and input bounds:** evidence is escaped and delimited with data-only rules applied last; `Rag:MaxContextTokens` is reserved before packing evidence. Query length, score threshold, upload size/pages/chunks, async queue, rate limiting, and CORS are bounded.
+- **Reindexing:** `DocumentId` is stable from tenant + filename; `Reindex=true` predeletes and rolls back on failure. Point IDs are `{documentId}:{chunkIndex}`, so tenant changes require a reindex. Atomicity is "atomic-ish", not transactional. `tenantId` is client-supplied and the UI passes `null`. Source PDF blobs are replaced atomically and removed on delete.
+- **Retrieval quality:** cosine scores are not calibrated confidence; citations are validated against retrieved chunks, but correctness is not guaranteed.
+- **PDF and viewer:** extraction can include encoding or spacing artifacts; scanned PDFs need OCR (`Pdf:OcrFallback` is not implemented). pdf.js loads from a CDN, with a native viewer fallback.
+- **Deployment:** no auth/tenant enforcement, no TLS, and the in-process indexing queue is not shared across replicas — run a single `api` replica until a durable queue exists. The multi-file UI uploads sequentially and the APIs remain single-file; per-file UI cap is 20 MB and the total request cap is 32 MB.
 
-1. Add retrieval eval tooling before changing embedders, chunking, or adding hybrid/rerank.
-2. Add server-side multi-file `/documents/index` and `/documents/preview`.
-3. Transactional document replacement / backup old chunks before predelete; currently `Reindex=true` predelete + rollback-delete is “atomic-ish”, not transactional.
-4. Apply `OpenCode:Temperature`, token limits, timeout, output policy if desired; pass `--standalone`/`--pure`/`--dir` only on CLI versions that support them.
-5. Add OCR fallback, better PDF normalization, chunking evaluation.
-6. Add tests for PDF extraction, chunking, indexing, retrieval, and answer generation.
+### Next engineering tasks
+
+1. Add authentication/tenant enforcement derived from an authenticated principal, plus secrets management and a TLS reverse proxy.
+2. Add retrieval eval tooling before changing embeddings, chunking, or adding hybrid/rerank.
+3. Replace the in-process indexing queue with a durable queue for multi-replica deployments.
+4. Add server-side multi-file `/documents/index` and `/documents/preview`.
+5. Add OCR fallback and PDF normalization improvements.
+6. Move blobs to object storage, add auth checks on `/documents/{id}/file`, and vendor pdf.js for offline deployments.
 7. Add structured logging and request correlation IDs.
-8. Add authentication, remove/adjust `MaxQueryLength`/input-size/rate-limit settings for production.
-9. Harden the Compose stack further: TLS reverse proxy, secrets manager, pin the OpenCode CLI build arg, and add auth on every endpoint.
-10. Review production `Rag:SystemPrompt`, `ReasoningStripper`, output token/thinking policy.
-11. Replace `LocalDocumentBlobStore` with object storage (and add auth/tenant checks on `/documents/{id}/file`); vendor pdf.js for offline viewers.
 
 ## 12. Docker deployment (API + OpenCode + Qdrant)
 
