@@ -175,8 +175,7 @@ public sealed class RagService : IRagService
                         ChunkIndex: x.Chunk.ChunkIndex,
                         Score: Math.Round(x.Chunk.Score, 6),
                         Text: Excerpt(x.Chunk.Text, 240),
-                        SourceUrl: CitationUrlBuilder.Build(
-                            x.Chunk.DocumentId, x.Chunk.PageNumber, x.Chunk.ChunkIndex, x.Chunk.Text),
+                        SourceUrl: CitationUrlBuilder.Build(x.Chunk.DocumentId, x.Chunk.PageNumber),
                         SourceNumber: x.Source))
                     .ToList();
             }

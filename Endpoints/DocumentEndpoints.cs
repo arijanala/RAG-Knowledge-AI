@@ -148,6 +148,7 @@ public static class DocumentEndpoints
         // ---------------- Source PDF for citation deep links ----------------
         docs.MapGet("/{documentId}/file", async (
             string documentId,
+            HttpContext httpContext,
             IDocumentBlobStore blobs,
             IVectorStore store,
             CancellationToken cancellationToken) =>
@@ -166,10 +167,12 @@ public static class DocumentEndpoints
                 });
             }
 
+            // Serve inline so citation links open in the browser's native PDF viewer.
+            httpContext.Response.Headers.ContentDisposition =
+                $"inline; filename=\"{SafeFileName(stored.FileName)}\"";
             return Results.File(
                 stored.Bytes,
                 stored.ContentType,
-                fileDownloadName: stored.FileName,
                 enableRangeProcessing: true);
         });
 

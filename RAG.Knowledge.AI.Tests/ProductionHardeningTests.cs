@@ -28,7 +28,7 @@ public class ProductionHardeningTests
         Assert.Single(response.Citations!);
         Assert.Equal(1, response.Citations![0].SourceNumber);
         Assert.NotNull(response.Citations![0].SourceUrl);
-        Assert.Contains("page=1", response.Citations![0].SourceUrl!, StringComparison.Ordinal);
+        Assert.EndsWith("#page=1", response.Citations![0].SourceUrl!, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -137,17 +137,13 @@ public class ProductionHardeningTests
     }
 
     [Fact]
-    public void CitationUrl_EncodesDocumentAndQuote()
+    public void CitationUrl_EncodesDocumentAndTargetsPage()
     {
-        var url = CitationUrlBuilder.Build("doc/1", 4, 7, "hello world & <tags>");
+        var url = CitationUrlBuilder.Build("doc/1", 4);
 
-        Assert.NotNull(url);
-        Assert.StartsWith("/api/v1/documents/doc%2F1/file?", url!, StringComparison.Ordinal);
-        Assert.Contains("page=4", url!, StringComparison.Ordinal);
-        Assert.Contains("chunk=7", url!, StringComparison.Ordinal);
-        Assert.Contains("quote=", url!, StringComparison.Ordinal);
-        Assert.DoesNotContain("<tags>", url!, StringComparison.Ordinal);
-        Assert.Null(CitationUrlBuilder.Build(null, 1, 1, "x"));
+        Assert.Equal("/api/v1/documents/doc%2F1/file#page=4", url);
+        Assert.Equal("/api/v1/documents/doc%2F1/file", CitationUrlBuilder.Build("doc/1", null));
+        Assert.Null(CitationUrlBuilder.Build(null, 1));
     }
 
     [Fact]

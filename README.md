@@ -33,7 +33,7 @@ Optional overrides — copy `.env.example` to `.env` and edit: `API_PORT` (if 50
 
 Data lives in four named volumes: `api_blobs` (source PDFs), `qdrant_storage` (vectors), `opencode_data` (CLI state), `dp_keys` (Blazor anti-forgery keys). `App_Data/` is gitignored; a fresh clone starts empty.
 
-The API is published on loopback only and has **no authentication** — do not expose it to an untrusted network. Citation highlighting loads pdf.js from a CDN, with a native PDF viewer fallback offline.
+The API is published on loopback only and has **no authentication** — do not expose it to an untrusted network. Citations open the stored PDF inline in the browser's native viewer at the cited page.
 
 Sections 2–11 below are the original Windows/local-development setup (SDK + local CLI + standalone Qdrant). Use them only if you intentionally want to run without containers.
 
@@ -62,7 +62,7 @@ Hardening already applied in this revision:
 - Config values are validated at startup; query/system-prompt lengths, score thresholds, uploads, preview size, and the async indexing queue are bounded.
 - Rate limiting is partitioned by client IP with `Retry-After`; CORS uses an explicit allowlist; error responses no longer expose internal exception text.
 - Container runs as a non-root user with a liveness probe on `/live`; development scripts bind Qdrant to loopback.
-- Indexing now retains the source PDF so inline citations are real links that open the viewer at the cited page and highlight the supporting passage.
+- Indexing now retains the source PDF so inline citations are real links that open the PDF at the cited page; the supporting excerpt is shown with the source in the answer.
 
 ## 1. Architecture
 
@@ -336,13 +336,13 @@ The current RAG generation configuration uses OpenCode CLI, enables thinking (`O
 
 ### 8.4 Clickable source citations
 
-`AskResponse.Citations` now includes `sourceNumber`, `sourceUrl`, and a short `text` excerpt. The Ask page renders each `[Source N, p. X]` in the answer as a link to:
+`AskResponse.Citations` includes `sourceNumber`, `sourceUrl`, and a short `text` excerpt. The Ask page renders each `[Source N, p. X]` in the answer as a link to:
 
 ```
-/viewer?documentId=<id>&page=<page>&chunk=<index>&quote=<passage>&fileName=<name>
+/api/v1/documents/<id>/file#page=<page>
 ```
 
-The viewer fetches `/api/v1/documents/{id}/file`, renders the cited page with pdf.js, and highlights the passage. If pdf.js cannot be loaded (for example, no internet access), it falls back to the browser's native PDF viewer with `#page=N`.
+The file endpoint serves the PDF inline, so the browser's native PDF viewer opens it at the cited page. There is no custom viewer page and no text-level highlighting; use the excerpt shown with the source to locate the passage.
 
 Storage details:
 
@@ -447,7 +447,7 @@ This is still a local development setup, not a production deployment guide. Serv
 - **Prompting and input bounds:** evidence is escaped and delimited with data-only rules applied last; `Rag:MaxContextTokens` is reserved before packing evidence. Query length, score threshold, upload size/pages/chunks, async queue, rate limiting, and CORS are bounded.
 - **Reindexing:** `DocumentId` is stable from tenant + filename; `Reindex=true` predeletes and rolls back on failure. Point IDs are `{documentId}:{chunkIndex}`, so tenant changes require a reindex. Atomicity is "atomic-ish", not transactional. `tenantId` is client-supplied and the UI passes `null`. Source PDF blobs are replaced atomically and removed on delete.
 - **Retrieval quality:** cosine scores are not calibrated confidence; citations are validated against retrieved chunks, but correctness is not guaranteed.
-- **PDF and viewer:** extraction can include encoding or spacing artifacts; scanned PDFs need OCR (`Pdf:OcrFallback` is not implemented). pdf.js loads from a CDN, with a native viewer fallback.
+- **PDF handling:** extraction can include encoding or spacing artifacts; scanned PDFs need OCR (`Pdf:OcrFallback` is not implemented). Citations use the browser's native PDF viewer; text-level highlighting is not provided.
 - **Deployment:** no auth/tenant enforcement, no TLS, and the in-process indexing queue is not shared across replicas — run a single `api` replica until a durable queue exists. The multi-file UI uploads sequentially and the APIs remain single-file; per-file UI cap is 20 MB and the total request cap is 32 MB.
 
 ### Next engineering tasks
@@ -457,7 +457,7 @@ This is still a local development setup, not a production deployment guide. Serv
 3. Replace the in-process indexing queue with a durable queue for multi-replica deployments.
 4. Add server-side multi-file `/documents/index` and `/documents/preview`.
 5. Add OCR fallback and PDF normalization improvements.
-6. Move blobs to object storage, add auth checks on `/documents/{id}/file`, and vendor pdf.js for offline deployments.
+6. Move blobs to object storage and add auth checks on `/documents/{id}/file`.
 7. Add structured logging and request correlation IDs.
 
 ## 12. Docker deployment (API + OpenCode + Qdrant)
@@ -522,5 +522,5 @@ Legacy `auth.json` files are imported into the database on first migration. Neve
 
 - Auth/tenant enforcement is still not implemented; do not expose the API directly to an untrusted network.
 - Documents indexed by an older build live in `knowledge_chunks` and cannot be queried by this build. Re-upload them into `knowledge_chunks_bge_small_en_v1_5`.
-- The pdf.js viewer loads its library from a CDN; vendor it for offline deployments.
+- Citations rely on the browser's native PDF viewer; there is no custom viewer or text highlighting.
 - The in-process indexing queue is not shared across replicas; run a single `api` replica unless you replace it with a durable queue.

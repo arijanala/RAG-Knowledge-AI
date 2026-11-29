@@ -46,18 +46,5 @@ code { background:#0b0d11; padding:.1rem .3rem; border-radius:4px; }
 .source-list { padding-left:1.4rem; line-height:1.6; }
 .source-list li { margin:.35rem 0; }
 .source-excerpt { color:var(--muted); font-size:.85rem; white-space:pre-wrap; }
-.viewer-layout { display:flex; gap:1rem; align-items:flex-start; }
-.pdf-host { flex:1; min-width:0; background:var(--card); border:1px solid var(--border); border-radius:10px; padding:.75rem; }
-.pdf-frame { width:100%; height:75vh; border:0; }
-.pdf-toolbar { display:flex; gap:.5rem; align-items:center; margin-bottom:.75rem; }
-.pdf-toolbar .btn { padding:.3rem .6rem; }
-.pdf-stage { overflow:auto; max-height:78vh; text-align:center; }
-.pdf-page { position:relative; display:inline-block; }
-#pdf-canvas { display:block; box-shadow:0 2px 12px #0008; }
-#pdf-highlights { position:absolute; left:0; top:0; pointer-events:none; }
-.pdf-highlight { position:absolute; background:rgba(110,168,254,.32); border:1px solid rgba(110,168,254,.65); border-radius:2px; }
-.quote-panel { width:280px; flex:none; background:var(--card); border:1px solid var(--border); border-radius:10px; padding:1rem; }
-.quote-panel blockquote { margin:0; color:var(--muted); font-size:.9rem; white-space:pre-wrap; }
-@media (max-width:900px) { .viewer-layout { flex-direction:column; } .quote-panel { width:100%; } }
 #blazor-error-ui { display:none; position:fixed; bottom:0; left:0; right:0; background:#5a1d22; color:#fff; padding:.6rem; z-index:1000; }
 #blazor-error-ui .reload { color:#fff; margin-left:.5rem; }

@@ -8,7 +8,7 @@ public sealed record CitationDto(
     int? ChunkIndex,
     double Score,
     string? Text,
-    /// <summary>Relative deep link to the stored PDF: /api/v1/documents/{id}/file?page=...&quote=...</summary>
+    /// <summary>Relative link to the stored PDF: /api/v1/documents/{id}/file#page=N</summary>
     string? SourceUrl = null,
     /// <summary>The [Source N] number used in the answer, so the UI can map labels to links.</summary>
     int SourceNumber = 0);
