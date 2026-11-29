@@ -6,6 +6,37 @@ The current implementation accepts PDF documents, extracts their text, splits it
 
 > **Project status:** The local indexing, vector storage, semantic search, and RAG question-answering flow have been tested with pdf files.
 
+## Quick start from a fresh clone (Docker only)
+
+**No .NET SDK, no local OpenCode installation, and no local Qdrant are needed.** The image contains the app and OpenCode CLI v2; Compose starts Qdrant on a private network.
+
+1. Install **Docker Desktop** (or Docker Engine + Compose plugin) and make sure the daemon is running with Linux containers.
+2. Clone and launch:
+
+   ```powershell
+   git clone <repository-url> RAG.Knowledge.AI
+   cd RAG.Knowledge.AI
+   docker compose up -d --build
+   ```
+
+3. Open **http://localhost:5085**. Upload a PDF, then use the Ask page. Health checks: `GET /live`, `GET /health`, `GET /ready`.
+4. Operate it:
+
+   ```powershell
+   docker compose ps                 # status
+   docker compose logs -f api        # API + OpenCode CLI logs
+   docker compose down               # stop; keeps data in named volumes
+   docker compose down -v            # stop AND delete PDFs, vectors, CLI state
+   ```
+
+Optional overrides — copy `.env.example` to `.env` and edit: `API_PORT` (if 5085 is busy), `QDRANT_API_KEY`, `OPENCODE_VERSION` (pin e.g. `2.4.2` for reproducible builds), `OPENCODE_WARMUP`, `OPENCODE_THINK`.
+
+Data lives in four named volumes: `api_blobs` (source PDFs), `qdrant_storage` (vectors), `opencode_data` (CLI state), `dp_keys` (Blazor anti-forgery keys). `App_Data/` is gitignored; a fresh clone starts empty.
+
+The API is published on loopback only and has **no authentication** — do not expose it to an untrusted network. Citation highlighting loads pdf.js from a CDN, with a native PDF viewer fallback offline.
+
+Sections 2–11 below are the original Windows/local-development setup (SDK + local CLI + standalone Qdrant). Use them only if you intentionally want to run without containers.
+
 ## Production readiness (read before exposing this service)
 
 **This build is still not safe to expose to an untrusted network.** The following are deliberate, unresolved blockers — not oversights:
@@ -425,6 +456,69 @@ Possible next engineering tasks:
 6. Add tests for PDF extraction, chunking, indexing, retrieval, and answer generation.
 7. Add structured logging and request correlation IDs.
 8. Add authentication, remove/adjust `MaxQueryLength`/input-size/rate-limit settings for production.
-9. Add Docker Compose for repeatable API + Qdrant startup; install `@opencode/cli`, `opencode auth login`, set `OPENCODE_CLI_PATH`, `Qdrant__BaseUrl`, `App__ApiBaseUrl`.
+9. Harden the Compose stack further: TLS reverse proxy, secrets manager, pin the OpenCode CLI build arg, and add auth on every endpoint.
 10. Review production `Rag:SystemPrompt`, `ReasoningStripper`, output token/thinking policy.
 11. Replace `LocalDocumentBlobStore` with object storage (and add auth/tenant checks on `/documents/{id}/file`); vendor pdf.js for offline viewers.
+
+## 12. Docker deployment (API + OpenCode + Qdrant)
+
+The image uses **Kestrel**, not IIS — IIS/ANCM only exists in Windows containers, while Qdrant is Linux-only. The stack is two Linux containers on a private bridge network:
+
+```text
+browser ──127.0.0.1:5085──> api (Kestrel + OpenCode CLI v2)
+                                  │ HTTP
+                                  └──────> qdrant:6333 (private network)
+```
+
+### Run it
+
+```powershell
+Copy-Item .env.example .env
+docker compose build
+docker compose up -d
+docker compose logs -f api
+```
+
+Open `http://localhost:5085`. Liveness is `GET /live`; dependency readiness is `GET /ready`.
+
+### What is in the image
+
+- `mcr.microsoft.com/dotnet/aspnet:10.0` (Debian), published Release app.
+- **OpenCode CLI v2** installed from `https://opencode.ai/v2/install` into `/usr/local/bin/opencode`. It is a native binary — no Node.js runtime is needed. Pin the build with `OPENCODE_VERSION` in `.env`.
+- Non-root user `app` (uid 10001), `DOTNET_EnableDiagnostics=0`, and a `/live` HEALTHCHECK (also in Compose).
+- `HOME=/home/app`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME` so OpenCode writes inside the writable home directory.
+
+### Volumes and configuration
+
+| Volume | Mount | Purpose |
+|---|---|---|
+| `api_blobs` | `/app/App_Data/documents` | Retained source PDFs for citation links |
+| `qdrant_storage` | `/qdrant/storage` | Vector index |
+| `opencode_data` | `/home/app/.local/share/opencode` | OpenCode v2 SQLite DB (accounts/settings) |
+| `dp_keys` | `/home/app/.aspnet` | ASP.NET DataProtection keys (Blazor anti-forgery) |
+
+Environment overrides are in `.env`: `API_PORT`, `QDRANT_API_KEY`, `OPENCODE_VERSION`, `OPENCODE_WARMUP`, `OPENCODE_THINK`. The API port is published on **loopback only**; Qdrant publishes no host port at all (the API reaches it over the private network). Put a TLS reverse proxy in front of the API before exposing it beyond localhost.
+
+`App__ApiBaseUrl` is intentionally `http://localhost:8080` inside Compose: Blazor Server makes these HTTP calls from the container itself, not from the browser. `API_PORT` only changes the published host port.
+
+### Credentials
+
+The configured model `opencode/big-pickle` is a bundled free model, so no login is required. For other providers, OpenCode v2 stores credentials in `opencode.db` (not a writable `auth.json`); choose one:
+
+- Set the provider's supported key on the container process, e.g. `OPENAI_API_KEY=...` in `.env` and add it under `api.environment`.
+- Or authenticate once into the `opencode_data` volume:
+
+```powershell
+docker compose run --rm --entrypoint /bin/bash api
+# inside the container:
+opencode auth login
+exit
+```
+
+Legacy `auth.json` files are imported into the database on first migration. Never bake credentials into the image.
+
+### Caveats
+
+- Auth/tenant enforcement is still not implemented; do not expose the API directly to an untrusted network.
+- The pdf.js viewer loads its library from a CDN; vendor it for offline deployments.
+- The in-process indexing queue is not shared across replicas; run a single `api` replica unless you replace it with a durable queue.

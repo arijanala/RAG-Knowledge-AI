@@ -1,0 +1,83 @@
+# Local / small-production stack: .NET 10 (Kestrel) + OpenCode CLI v2 + Qdrant.
+# No IIS: ASP.NET Core runs on Kestrel inside the Linux container.
+#
+# Quick start:
+#   docker compose build
+#   docker compose up -d
+#   docker compose logs -f api
+#
+# Copy .env.example to .env to override secrets/ports. Never commit .env.
+
+name: rag-knowledge-ai
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Pin a v2 release for reproducible builds, e.g. 2.4.2.
+        OPENCODE_VERSION: "${OPENCODE_VERSION:-}"
+    image: rag-knowledge-ai:local
+    container_name: rag-api
+    restart: unless-stopped
+    ports:
+      # Loopback only; put a TLS reverse proxy in front for external access.
+      - "127.0.0.1:${API_PORT:-5085}:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: "Production"
+      Qdrant__BaseUrl: "http://qdrant:6333"
+      Qdrant__ApiKey: "${QDRANT_API_KEY:-}"
+      # Server-side Blazor HttpClient calls this from inside the container, not from the browser.
+      App__ApiBaseUrl: "http://localhost:8080"
+      OpenCode__CliPath: "/usr/local/bin/opencode"
+      OpenCode__Warmup: "${OPENCODE_WARMUP:-true}"
+      OpenCode__Think: "${OPENCODE_THINK:-true}"
+      Cors__AllowedOrigins__0: "http://localhost:${API_PORT:-5085}"
+    volumes:
+      # Retained source PDFs for clickable citations.
+      - api_blobs:/app/App_Data/documents
+      # OpenCode v2 SQLite DB (credentials/settings). Seeded from the image dir on first run.
+      - opencode_data:/home/app/.local/share/opencode
+      # Blazor Server anti-forgery / DataProtection keys survive container restarts.
+      - dp_keys:/home/app/.aspnet
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    networks:
+      - rag
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/live"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.2-unprivileged
+    container_name: rag-qdrant
+    restart: unless-stopped
+    # No host port published: the API reaches Qdrant over the private `rag` network.
+    # For ad-hoc inspection: docker compose exec qdrant bash (or add a loopback port temporarily).
+    environment:
+      QDRANT__SERVICE__API_KEY: "${QDRANT_API_KEY:-}"
+    volumes:
+      - qdrant_storage:/qdrant/storage
+    networks:
+      - rag
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/6333'"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+networks:
+  rag:
+    driver: bridge
+
+volumes:
+  qdrant_storage:
+  api_blobs:
+  opencode_data:
+  dp_keys:
