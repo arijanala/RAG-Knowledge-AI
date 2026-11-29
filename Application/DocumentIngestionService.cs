@@ -24,7 +24,7 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
     private readonly IVectorStore _store;
     private readonly IDocumentBlobStore _blobs;
     private readonly bool _storeSources;
-    private readonly OpenCodeOptions _openCode;
+    private readonly EmbeddingOptions _embeddingOptions;
     private readonly QdrantOptions _qdrant;
     private readonly ChunkingOptions _chunking;
     private readonly PdfOptions _pdfOptions;
@@ -36,7 +36,7 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
         IEmbeddingGenerator embeddings,
         IVectorStore store,
         IDocumentBlobStore blobs,
-        IOptions<OpenCodeOptions> openCode,
+        IOptions<EmbeddingOptions> embeddingOptions,
         IOptions<QdrantOptions> qdrant,
         IOptions<ChunkingOptions> chunking,
         IOptions<PdfOptions> pdfOptions,
@@ -49,7 +49,7 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
         _store = store;
         _blobs = blobs;
         _storeSources = documentStore.Value.Enabled;
-        _openCode = openCode.Value;
+        _embeddingOptions = embeddingOptions.Value;
         _qdrant = qdrant.Value;
         _chunking = chunking.Value;
         _pdfOptions = pdfOptions.Value;
@@ -106,8 +106,8 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
             }
 
             // 5. Batch embed + upsert with bounded concurrency.
-            int batchSize = Math.Max(1, _openCode.EmbeddingBatchSize);
-            int maxConcurrency = Math.Max(1, _openCode.MaxConcurrency);
+            int batchSize = Math.Max(1, _embeddingOptions.BatchSize);
+            int maxConcurrency = Math.Max(1, _embeddingOptions.MaxBatchConcurrency);
             var batches = chunks.Chunk(batchSize).ToList();
             int[] indexedCounter = { 0 };
             string now = DateTimeOffset.UtcNow.ToString("O");

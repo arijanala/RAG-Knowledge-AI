@@ -117,9 +117,12 @@ public class ProductionHardeningTests
         AssertInvalid(new RetrievalOptions { DefaultLimit = 50, MaxLimit = 10 });
         AssertInvalid(new OpenCodeOptions { MaxQueryLength = int.MaxValue });
         AssertInvalid(new QdrantOptions { CollectionName = "bad/name" });
+        AssertInvalid(new EmbeddingOptions { VectorSize = 0 });
+        AssertInvalid(new EmbeddingOptions { MaxTokenCount = 1024 });
 
         AssertValid(new ChunkingOptions());
         AssertValid(new RetrievalOptions());
+        AssertValid(new EmbeddingOptions());
     }
 
     [Fact]
@@ -229,6 +232,7 @@ public class ProductionHardeningTests
 
     private sealed class FakeEmbeddings : IEmbeddingGenerator
     {
+        public string ModelId => "fake/embeddings";
         public int VectorSize => 8;
         public Task<float[]> EmbedAsync(string text, CancellationToken cancellationToken) => Task.FromResult(new float[8]);
         public Task<IReadOnlyList<float[]>> EmbedBatchAsync(IReadOnlyList<string> texts, CancellationToken cancellationToken)

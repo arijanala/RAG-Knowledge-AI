@@ -9,9 +9,9 @@ public sealed class QdrantOptions
     [Required, Url]
     public string BaseUrl { get; set; } = "http://localhost:6333";
     [Required, RegularExpression(@"^[A-Za-z0-9_-]+$")]
-    public string CollectionName { get; set; } = "knowledge_chunks";
+    public string CollectionName { get; set; } = "knowledge_chunks_bge_small_en_v1_5";
     [Range(1, 8192)]
-    public int VectorSize { get; set; } = 768;
+    public int VectorSize { get; set; } = 384;
     public string Distance { get; set; } = "Cosine";
     public bool OnDiskPayload { get; set; } = true;
     public bool CreatePayloadIndexes { get; set; } = true;

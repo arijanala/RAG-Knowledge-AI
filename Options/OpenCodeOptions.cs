@@ -25,8 +25,6 @@ public sealed class OpenCodeOptions
     public bool Warmup { get; set; } = true;
     [Range(1, 64)]
     public int MaxConcurrency { get; set; } = 4;
-    [Range(1, 10_000)]
-    public int EmbeddingBatchSize { get; set; } = 32;        // not used by opencode; hashing embedder
     [Range(1, 100_000)]
     public int MaxQueryLength { get; set; } = 8_000;
 

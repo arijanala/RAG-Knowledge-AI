@@ -4,7 +4,7 @@ using Microsoft.Extensions.Options;
 
 namespace RAG.Knowledge.AI.Infrastructure.Background;
 
-/// <summary>Pulls models if missing + warms embeddings/chat so first request isn't cold. Best-effort.</summary>
+/// <summary>Warms the local ONNX embedding model and chat CLI so first request isn't cold. Best-effort.</summary>
 public sealed class ModelWarmupService : BackgroundService
 {
     private readonly IServiceProvider _sp;

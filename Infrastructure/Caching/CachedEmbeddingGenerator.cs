@@ -13,19 +13,18 @@ public sealed class CachedEmbeddingGenerator : IEmbeddingGenerator
     private readonly IEmbeddingGenerator _inner;
     private readonly HybridCache _cache;
     private readonly RetrievalOptions _retrieval;
-    private readonly OpenCodeOptions _opencode;
 
     public CachedEmbeddingGenerator(
         IEmbeddingGenerator inner,
         HybridCache cache,
-        IOptions<RetrievalOptions> retrieval,
-        IOptions<OpenCodeOptions> openCode)
+        IOptions<RetrievalOptions> retrieval)
     {
         _inner = inner;
         _cache = cache;
         _retrieval = retrieval.Value;
-        _opencode = openCode.Value;
     }
+
+    public string ModelId => _inner.ModelId;
 
     public int VectorSize => _inner.VectorSize;
 
@@ -47,7 +46,7 @@ public sealed class CachedEmbeddingGenerator : IEmbeddingGenerator
     private string Key(string text)
     {
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
-        // Vector size/implementation identity prevents stale vectors surviving an embedder change.
-        return $"emb:v2:{_inner.GetType().Name}:{_inner.VectorSize}:{_opencode.Model}:{hash}";
+        // Model identity and vector size prevent stale vectors surviving an embedder change.
+        return $"emb:v3:{_inner.ModelId}:{_inner.VectorSize}:{hash}";
     }
 }

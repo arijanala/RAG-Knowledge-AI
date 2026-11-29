@@ -7,6 +7,7 @@ using RAG.Knowledge.AI.Infrastructure.Background;
 using RAG.Knowledge.AI.Infrastructure.Caching;
 using RAG.Knowledge.AI.Infrastructure.Chunking;
 using RAG.Knowledge.AI.Infrastructure.Documents;
+using RAG.Knowledge.AI.Infrastructure.Embeddings;
 using RAG.Knowledge.AI.Infrastructure.ExceptionHandling;
 using RAG.Knowledge.AI.Infrastructure.HealthChecks;
 using RAG.Knowledge.AI.Infrastructure.OpenCode;
@@ -35,6 +36,7 @@ void RegisterOptions<T>(string section) where T : class
     => builder.Services.AddOptions<T>().BindConfiguration(section).ValidateDataAnnotations().ValidateOnStart();
 
 RegisterOptions<OpenCodeOptions>(OpenCodeOptions.SectionName);
+RegisterOptions<EmbeddingOptions>(EmbeddingOptions.SectionName);
 RegisterOptions<QdrantOptions>(QdrantOptions.SectionName);
 RegisterOptions<ChunkingOptions>(ChunkingOptions.SectionName);
 RegisterOptions<RetrievalOptions>(RetrievalOptions.SectionName);
@@ -50,7 +52,22 @@ builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
 
 var resilience = builder.Configuration.GetSection(ResilienceOptions.SectionName).Get<ResilienceOptions>() ?? new ResilienceOptions();
 var openCodeCfg = builder.Configuration.GetSection(OpenCodeOptions.SectionName).Get<OpenCodeOptions>() ?? new OpenCodeOptions();
+var embeddingCfg = builder.Configuration.GetSection(EmbeddingOptions.SectionName).Get<EmbeddingOptions>() ?? new EmbeddingOptions();
 var qdrantCfg = builder.Configuration.GetSection(QdrantOptions.SectionName).Get<QdrantOptions>() ?? new QdrantOptions();
+
+if (embeddingCfg.VectorSize != qdrantCfg.VectorSize)
+    throw new InvalidOperationException(
+        $"Embedding.VectorSize ({embeddingCfg.VectorSize}) must match Qdrant.VectorSize ({qdrantCfg.VectorSize}). Reindex into a model-versioned collection after changing either value.");
+
+var embeddingModelDir = Path.GetFullPath(Path.Combine(builder.Environment.ContentRootPath, embeddingCfg.ModelPath));
+foreach (var modelFile in new[] { embeddingCfg.ModelFile, embeddingCfg.VocabFile })
+{
+    var modelFilePath = Path.Combine(embeddingModelDir, modelFile);
+    if (!File.Exists(modelFilePath))
+        throw new FileNotFoundException(
+            $"Embedding model file not found: {modelFilePath}. Restore {embeddingCfg.ModelId} under {embeddingCfg.ModelPath}.",
+            modelFilePath);
+}
 
 // Qdrant resilient HTTP — one canonical client for the store and health check.
 builder.Services.AddHttpClient("Qdrant", c =>
@@ -70,14 +87,13 @@ builder.Services.AddHttpClient("Qdrant", c =>
 // opencode.exe chat (no HTTP LLM server)
 builder.Services.AddSingleton<IOpenCodeChatClient, OpenCodeChatClient>();
 
-// Embeddings: local hashing embedder -> Qdrant.
-builder.Services.AddSingleton<HashingEmbeddingGenerator>(_ => new HashingEmbeddingGenerator(qdrantCfg.VectorSize));
+// Embeddings: local BGE-small-en-v1.5 ONNX model -> Qdrant.
+builder.Services.AddSingleton<BgeOnnxEmbeddingGenerator>();
 builder.Services.AddSingleton<IEmbeddingGenerator>(sp =>
     new CachedEmbeddingGenerator(
-        sp.GetRequiredService<HashingEmbeddingGenerator>(),
+        sp.GetRequiredService<BgeOnnxEmbeddingGenerator>(),
         sp.GetRequiredService<HybridCache>(),
-        sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<RetrievalOptions>>(),
-        sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<OpenCodeOptions>>()));
+        sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<RetrievalOptions>>()));
 
 builder.Services.AddSingleton<QdrantVectorStore>(sp => new QdrantVectorStore(
     sp.GetRequiredService<IHttpClientFactory>().CreateClient("Qdrant"),

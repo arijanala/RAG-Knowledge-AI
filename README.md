@@ -8,7 +8,7 @@ The current implementation accepts PDF documents, extracts their text, splits it
 
 ## Quick start from a fresh clone (Docker only)
 
-**No .NET SDK, no local OpenCode installation, and no local Qdrant are needed.** The image contains the app and OpenCode CLI v2; Compose starts Qdrant on a private network.
+**No .NET SDK, no local OpenCode installation, no local embedding service, and no local Qdrant are needed.** The image contains the app, the BGE-small-en-v1.5 ONNX model files (bundled under `Models/`, ~34 MB — keep this directory in git), and OpenCode CLI v2; Compose starts Qdrant on a private network.
 
 1. Install **Docker Desktop** (or Docker Engine + Compose plugin) and make sure the daemon is running with Linux containers.
 2. Clone and launch:
@@ -29,7 +29,7 @@ The current implementation accepts PDF documents, extracts their text, splits it
    docker compose down -v            # stop AND delete PDFs, vectors, CLI state
    ```
 
-Optional overrides — copy `.env.example` to `.env` and edit: `API_PORT` (if 5085 is busy), `QDRANT_API_KEY`, `OPENCODE_VERSION` (pin e.g. `2.4.2` for reproducible builds), `OPENCODE_WARMUP`, `OPENCODE_THINK`.
+Optional overrides — copy `.env.example` to `.env` and edit: `API_PORT` (if 5085 is busy), `QDRANT_API_KEY`, `OPENCODE_VERSION` (pin e.g. `2.4.2` for reproducible builds), `OPENCODE_WARMUP`, `OPENCODE_THINK`, `EMBEDDING_THREADS` (0 = ONNX Runtime chooses automatically).
 
 Data lives in four named volumes: `api_blobs` (source PDFs), `qdrant_storage` (vectors), `opencode_data` (CLI state), `dp_keys` (Blazor anti-forgery keys). `App_Data/` is gitignored; a fresh clone starts empty.
 
@@ -48,7 +48,7 @@ Sections 2–11 below are the original Windows/local-development setup (SDK + lo
 | Qdrant hardening | **Dev setup only** | Private network + `Qdrant__ApiKey` from a secret store; never publish Qdrant ports to the host network. |
 | Secrets | **None** | Move CLI credentials and Qdrant keys to a secret manager. |
 | Durable indexing queue | **In-process** | Move job state off-process for multi-instance deployments. |
-| Learned embeddings | **Hashing embedder** | Replace `IEmbeddingGenerator` and use a versioned Qdrant collection. |
+| Embedding operations | **Local ONNX, in-process** | Move inference behind a service or queue if API replicas must scale independently. |
 | Hybrid/rerank options | **Accepted but ignored** | Either implement in `QdrantVectorStore` or remove the settings. |
 
 Hardening already applied in this revision:
@@ -71,12 +71,13 @@ flowchart TD
     A[PDF upload] --> B[.NET 10 Web API]
     B --> C[PdfPig: extract text]
     C --> D[Chunk text: 384 tokens, 64-token overlap]
-    D --> E[Local hashing embedder]
-    E --> F[768-dimensional vectors]
-    F --> G[Qdrant: knowledge_chunks]
+    D --> E[Local BGE-small-en-v1.5 ONNX embedder]
+    E --> F[384-dimensional vectors]
+
+    F --> G[Qdrant: knowledge_chunks_bge_small_en_v1_5]
 
     H[User question] --> B
-    B --> I[Embed question with hashing embedder]
+    B --> I[Embed question with BGE-small-en-v1.5]
     I --> J[Qdrant cosine similarity search]
     G --> J
     J --> K[Top matching passages]
@@ -91,10 +92,10 @@ flowchart TD
 | .NET 10 / ASP.NET Core | HTTP API and orchestration | `net10.0` |
 | PdfPig | PDF text extraction | NuGet package `PdfPig` |
 | OpenCode CLI | Local model runtime | `opencode.exe` |
-| `hashing embedder` | Text embeddings | 768 dimensions |
+| `BAAI/bge-small-en-v1.5` (ONNX int8) | Text embeddings | 384 dimensions, `[CLS]` pooling + L2 normalization |
 | `opencode/big-pickle` | Answer generation | Local chat model |
 | Qdrant | Vector database | `http://localhost:6333` |
-| Qdrant collection | Stores document chunks | `knowledge_chunks`, cosine distance |
+| Qdrant collection | Stores document chunks | `knowledge_chunks_bge_small_en_v1_5`, cosine distance |
 | Docker Desktop | Runs Qdrant locally | Linux container, `linux/amd64` observed |
 
 ## 2. Prerequisites
@@ -128,7 +129,7 @@ opencode --version
 
 Install OpenCode CLI for Windows, run `opencode auth login`, then verify `opencode --version`.
 
-- Embeddings: local `hashing embedder`; no model download.
+- Embeddings: local `BAAI/bge-small-en-v1.5` ONNX int8 model files in `Models/bge-small-en-v1.5`; no download or embedding service at runtime.
 - Chat: `opencode/big-pickle` through `opencode.exe`; set `OpenCode:Model` to change it.
 - CLI path: `OpenCode:CliPath` or `OPENCODE_CLI_PATH`; empty auto-resolves `opencode.exe`.
 
@@ -162,7 +163,7 @@ Qdrant endpoints:
 - gRPC: `localhost:6334`
 - Dashboard: `http://localhost:6333/dashboard`
 
-The API creates the `knowledge_chunks` collection when indexing if it does not already exist. Its vector configuration is 768 dimensions with cosine distance.
+The API creates the `knowledge_chunks_bge_small_en_v1_5` collection when indexing if it does not already exist. Its vector configuration is 384 dimensions with cosine distance. A collection holding vectors from the old hashing embedder is intentionally not reused; index into the model-versioned collection.
 
 > If a container named `qdrant` already exists, do not run the `docker run` command again unchanged. Start the existing container with `docker start qdrant`.
 
@@ -203,14 +204,14 @@ The current `Program.cs` configures the services directly:
 |---|---|
 | OpenCode CLI base URL | `opencode.exe` |
 | Qdrant base URL | `http://localhost:6333` |
-| Embedding model | `hashing embedder` |
+| Embedding model | `BAAI/bge-small-en-v1.5` ONNX int8 |
 | Chat model | `opencode/big-pickle` |
-| Qdrant collection | `knowledge_chunks` |
-| Vector size | `768` |
+| Qdrant collection | `knowledge_chunks_bge_small_en_v1_5` |
+| Vector size | `384` |
 | Vector distance | Cosine |
-| Indexing batch size | `32` |
-| Chunk size | `1000` characters |
-| Chunk overlap | `150` characters |
+| Embedding batch size | `32` |
+| Chunk size | `384` tokens (approximately) |
+| Chunk overlap | `64` tokens (approximately) |
 
 Both HTTP clients have explicit timeouts: five minutes for OpenCode CLI and two minutes for Qdrant.
 
@@ -223,7 +224,7 @@ From the project directory:
 ```powershell
 dotnet restore
 dotnet build
-dotnet run --urls http://localhost:5080
+dotnet run --urls http://localhost:5085
 ```
 
 The API should listen on:
@@ -284,7 +285,7 @@ The indexing endpoint:
 1. Validates the uploaded PDF.
 2. Extracts text page by page with PdfPig.
 3. Splits text into token-aware chunks (384 tokens with 64-token overlap by default), preferring word boundaries.
-4. Embeds chunks with the local `hashing embedder`.
+4. Embeds chunks with the local `BGE-small-en-v1.5` ONNX model.
 5. Stores the vectors and payload metadata in Qdrant.
 
 Each Qdrant point includes metadata such as `documentId`, `fileName`, `chunkIndex`, `pageNumber`, and the chunk `text`.
@@ -359,24 +360,28 @@ The first successful indexing test used `Instructions.pdf`.
 ```json
 {
   "message": "Document indexed successfully.",
+  "documentId": "<stable-document-id>",
   "fileName": "Instructions.pdf",
   "pageCount": 2,
   "totalCharacters": 5601,
   "indexedChunks": 7,
-  "embeddingModel": "hashing embedder",
-  "vectorDimensions": 768,
-  "collection": "knowledge_chunks"
+  "documentHash": "<sha256>",
+  "documentVersion": 1,
+  "collection": "knowledge_chunks_bge_small_en_v1_5",
+  "elapsedMs": 0,
+  "warnings": []
 }
 ```
 
-Qdrant then reported:
+After re-indexing with BGE, Qdrant should report:
 
 - Collection status: green
-- Points stored: 7
-- Vector dimensions: 768
-- Payload included the original chunk text and document metadata
+- Vector dimensions: 384
+- Payload includes the original chunk text and document metadata
 
-Semantic search was also verified. For the event-driven architecture question, the top result had a similarity score of approximately `0.64` and retrieved CV evidence describing order and customer flows implemented with Azure Event Grid, Service Bus, and Front Door.
+The exact chunk count and elapsed time depend on the PDF and machine. Existing `knowledge_chunks` points from the hashing embedder are not compatible with this collection and must be re-uploaded.
+
+Semantic search was also verified. A previous hashing-embedder run reported a top score around `0.64`; that number is not comparable to BGE cosine scores. Re-run `/documents/search` after indexing to establish the new baseline for your corpus.
 
 ## 10. Git setup
 
@@ -433,10 +438,10 @@ Before `git add .`, inspect `git status` and confirm that the CV PDF, secrets, g
 
 ## 11. Current limitations and next development steps
 
-**Not inherited from Ollama.** There is no Ollama server, `qwen3:4b`, `nomic-embed-text`, or Ollama `num_predict`/`think=false` path in current code. These limitations apply to the current **OpenCode CLI + local hashing embeddings + Qdrant** implementation:
+**Not inherited from Ollama.** There is no Ollama server, `qwen3:4b`, `nomic-embed-text`, or Ollama `num_predict`/`think=false` path in current code. These limitations apply to the current **OpenCode CLI + local BGE ONNX embeddings + Qdrant** implementation:
 
 - The current implementation is a local development setup; it is not yet a production deployment guide. Service URLs/model/Qdrant settings are configuration (`OpenCode:*`, `Qdrant:*`, `App:ApiBaseUrl`), not hard-coded; production auth/secrets are not included.
-- **Embeddings are not learned embeddings.** `HashingEmbeddingGenerator` uses deterministic FNV-1a bag-of-words + char trigrams, token weight `1.0`, trigram weight `0.3`, signed hashing, L2 normalization, `Qdrant:VectorSize=768`, cosine. No Ollama `nomic-embed-text`, no OpenCode embedding model. Retrieval quality depends on chunk boundaries, hashing collisions, chunking, `ScoreThreshold`, `DefaultLimit`/`MaxLimit`, `MaxContextTokens`, and `Hybrid`/`Rerank` settings. `Rerank=true` is not applied in `RagService`.
+- **Embeddings are local learned embeddings.** `BgeOnnxEmbeddingGenerator` runs `BAAI/bge-small-en-v1.5` int8 ONNX in-process, lowercases with the BERT WordPiece tokenizer, truncates at `Embedding:MaxTokenCount=512`, uses the upstream `[CLS]` pooling, and L2-normalizes to 384 dimensions. There is no Ollama embedding server and no OpenCode embedding model. Retrieval quality still depends on chunk boundaries, chunking, `ScoreThreshold`, `DefaultLimit`/`MaxLimit`, `MaxContextTokens`, and `Hybrid`/`Rerank` settings. `Hybrid=true` and `Rerank=true` are accepted but not applied.
 - **OpenCode generation limits are CLI/provider limits, not Ollama `num_predict`.** `OpenCode:Think=true` applies to `/ask` (RAG) only; `/chat` deliberately runs without `--thinking` to reduce latency. No `num_predict`/`num_ctx` CLI flags and no enforced output-token cap. `OpenCode:MaxQueryLength=8000` is enforced by `/chat` and `/documents/*`; client-supplied generation parameters are clamped server-side. `OpenCode:NumPredict`/`NumCtx`/`Temperature` are API-compatibility fields not applied by the CLI. Token counts in responses are estimates when the CLI reports none. Provider/cloud rate limits and context limits still apply. `OpenCodeChatClient` reports `Truncated=false`, `DoneReason="stop"`; `MaxOutputChars=200_000`, `OpenCode:Timeout=00:02:00`, `OpenCode:MaxConcurrency` (process gate), `FallbackModel`, output-kill/timeout still apply. `ReasoningStripper` strips chain-of-thought from final output.
 - **RAG prompt still constrains output style.** `Rag:SystemPrompt` asks concise evidence-based answers, `Rag:NumPredict` is not applied; `Rag:MaxContextTokens` is now reserved against the system prompt and question before packing evidence. `Rag:CitationStyle` is a display hint only. Untrusted text is escaped and delimited, with the "treat as data" rules repeated last in the user prompt. Input limits: `OpenCode:MaxQueryLength`, `Retrieval:MaxLimit`, score threshold `[0,1]`, `Pdf:MaxFileSizeMb`, `Pdf:MaxPages`, `Chunking:MaxChunks`, upload `32 MB`, bounded async queue, per-client `RateLimiting`, and explicit CORS allowlist.
 - **Document re-indexing:** `DocumentId` is stable `StableGuid.FromName("doc:{tenantId}:{fileName}")`, independent of `documentHash`; explicit `DocumentId` overrides. `/documents/index` reindexes (`Reindex=true`, predelete + rollback) same `documentId`. A failed pre-delete now aborts instead of leaving stale chunks; delete+upsert is serialized per document; rollback uses a non-cancelled token. `documentHash` covers the emitted chunks plus chunking settings. Point IDs remain `{documentId}:{chunkIndex}` (tenant is **not** part of the point ID — changing it requires a reindex). Atomicity is “atomic-ish”, not transactional. `tenantId` filtering is client-supplied and the UI passes `null`. Source PDF blobs are replaced atomically on reindex and removed on delete.
@@ -448,7 +453,7 @@ Before `git add .`, inspect `git status` and confirm that the CV PDF, secrets, g
 
 Possible next engineering tasks:
 
-1. Add a real learned `IEmbeddingGenerator` (provider-owned; update Qdrant vector size/versioned collection).
+1. Add retrieval eval tooling before changing embedders, chunking, or adding hybrid/rerank.
 2. Add server-side multi-file `/documents/index` and `/documents/preview`.
 3. Transactional document replacement / backup old chunks before predelete; currently `Reindex=true` predelete + rollback-delete is “atomic-ish”, not transactional.
 4. Apply `OpenCode:Temperature`, token limits, timeout, output policy if desired; pass `--standalone`/`--pure`/`--dir` only on CLI versions that support them.
@@ -484,6 +489,7 @@ Open `http://localhost:5085`. Liveness is `GET /live`; dependency readiness is `
 ### What is in the image
 
 - `mcr.microsoft.com/dotnet/aspnet:10.0` (Debian), published Release app.
+- **BGE-small-en-v1.5 int8 ONNX** model files bundled under `/app/Models/bge-small-en-v1.5`; no embedding API or download at startup.
 - **OpenCode CLI v2** installed from `https://opencode.ai/v2/install` into `/usr/local/bin/opencode`. It is a native binary — no Node.js runtime is needed. Pin the build with `OPENCODE_VERSION` in `.env`.
 - Non-root user `app` (uid 10001), `DOTNET_EnableDiagnostics=0`, and a `/live` HEALTHCHECK (also in Compose).
 - `HOME=/home/app`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME` so OpenCode writes inside the writable home directory.
@@ -497,7 +503,7 @@ Open `http://localhost:5085`. Liveness is `GET /live`; dependency readiness is `
 | `opencode_data` | `/home/app/.local/share/opencode` | OpenCode v2 SQLite DB (accounts/settings) |
 | `dp_keys` | `/home/app/.aspnet` | ASP.NET DataProtection keys (Blazor anti-forgery) |
 
-Environment overrides are in `.env`: `API_PORT`, `QDRANT_API_KEY`, `OPENCODE_VERSION`, `OPENCODE_WARMUP`, `OPENCODE_THINK`. The API port is published on **loopback only**; Qdrant publishes no host port at all (the API reaches it over the private network). Put a TLS reverse proxy in front of the API before exposing it beyond localhost.
+Environment overrides are in `.env`: `API_PORT`, `QDRANT_API_KEY`, `OPENCODE_VERSION`, `OPENCODE_WARMUP`, `OPENCODE_THINK`, and `EMBEDDING_THREADS` (0 = ONNX Runtime chooses). The API port is published on **loopback only**; Qdrant publishes no host port at all (the API reaches it over the private network). Put a TLS reverse proxy in front of the API before exposing it beyond localhost.
 
 `App__ApiBaseUrl` is intentionally `http://localhost:8080` inside Compose: Blazor Server makes these HTTP calls from the container itself, not from the browser. `API_PORT` only changes the published host port.
 
@@ -520,5 +526,6 @@ Legacy `auth.json` files are imported into the database on first migration. Neve
 ### Caveats
 
 - Auth/tenant enforcement is still not implemented; do not expose the API directly to an untrusted network.
+- Documents indexed by an older build live in `knowledge_chunks` and cannot be queried by this build. Re-upload them into `knowledge_chunks_bge_small_en_v1_5`.
 - The pdf.js viewer loads its library from a CDN; vendor it for offline deployments.
 - The in-process indexing queue is not shared across replicas; run a single `api` replica unless you replace it with a durable queue.
