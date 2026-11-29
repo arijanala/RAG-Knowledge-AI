@@ -52,11 +52,13 @@ public sealed class IndexingBackgroundService : BackgroundService
                 }
                 else
                 {
+                    // Keep internal error text in logs; expose only a stable code to clients.
+                    _log.LogWarning("Background indexing job {JobId} failed: {Error}", request.JobId, result.Error);
                     _queue.UpdateJob((current ?? IndexingJob.Create(request.FileName)) with
                     {
                         JobId = request.JobId,
                         Status = IndexingJobStatus.Failed,
-                        Error = result.Error,
+                        Error = "INDEXING_FAILED",
                         CompletedAt = DateTimeOffset.UtcNow
                     });
                 }
@@ -66,7 +68,7 @@ public sealed class IndexingBackgroundService : BackgroundService
                 _log.LogError(ex, "Background indexing job {JobId} failed.", request.JobId);
                 var current = _queue.GetJob(request.JobId);
                 if (current != null)
-                    _queue.UpdateJob(current with { Status = IndexingJobStatus.Failed, Error = ex.Message, CompletedAt = DateTimeOffset.UtcNow });
+                    _queue.UpdateJob(current with { Status = IndexingJobStatus.Failed, Error = "INDEXING_FAILED", CompletedAt = DateTimeOffset.UtcNow });
             }
         }
     }

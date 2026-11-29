@@ -18,13 +18,36 @@ public sealed class OpenCodeChatClient : IOpenCodeChatClient
     private static readonly Regex AnsiRegex = new(@"\x1B\[[0-?]*[ -/]*[@-~]", RegexOptions.Compiled);
 
     private readonly OpenCodeOptions _options;
+    private readonly SemaphoreSlim _gate;
 
-    public OpenCodeChatClient(IOptions<OpenCodeOptions> options) => _options = options.Value;
+    public OpenCodeChatClient(IOptions<OpenCodeOptions> options)
+    {
+        _options = options.Value;
+        _gate = new SemaphoreSlim(Math.Max(1, _options.MaxConcurrency), Math.Max(1, _options.MaxConcurrency));
+    }
 
     public async Task<ChatResult> ChatAsync(
         string model,
         IReadOnlyList<ChatMessage> messages,
         ChatOptions? options,
+        bool think,
+        CancellationToken cancellationToken)
+    {
+        // Bound concurrent CLI processes; every request otherwise spawns its own process.
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            return await ChatCoreAsync(model, messages, think, cancellationToken);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async Task<ChatResult> ChatCoreAsync(
+        string model,
+        IReadOnlyList<ChatMessage> messages,
         bool think,
         CancellationToken cancellationToken)
     {
@@ -121,21 +144,22 @@ public sealed class OpenCodeChatClient : IOpenCodeChatClient
         }
 
         using var proc = new Process { StartInfo = psi };
-        var stdout = new StringBuilder();
-        var stderr = new StringBuilder();
-        var stdoutCapReached = false;
-
-        var tcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stdout = new OutputBuffer();
+        var stderr = new OutputBuffer();
+        var timeoutMs = (int)Math.Max(1000, options.Timeout.TotalMilliseconds);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeoutMs);
 
         proc.OutputDataReceived += (_, e) =>
         {
             if (e.Data is null) return;
-            if (stdout.Length < MaxOutputChars) stdout.AppendLine(e.Data);
-            else if (!stdoutCapReached) { stdoutCapReached = true; try { proc.Kill(entireProcessTree: true); } catch { } }
+            // StringBuilder is not thread-safe; event handlers run on threadpool threads.
+            if (stdout.AppendLine(e.Data)) TryKill(proc);
         };
-        proc.ErrorDataReceived += (_, e) => { if (e.Data != null && stderr.Length < MaxOutputChars) stderr.AppendLine(e.Data); };
-        proc.Exited += (_, _) => tcs.TrySetResult(proc.ExitCode);
-        proc.EnableRaisingEvents = true;
+        proc.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data is not null) stderr.AppendLine(e.Data);
+        };
 
         try { proc.Start(); }
         catch (System.ComponentModel.Win32Exception)
@@ -146,12 +170,24 @@ public sealed class OpenCodeChatClient : IOpenCodeChatClient
         proc.BeginOutputReadLine();
         proc.BeginErrorReadLine();
 
-        try { await proc.StandardInput.WriteLineAsync(prompt); proc.StandardInput.Close(); }
-        catch (IOException) { /* process exited before stdin written */ }
-
-        var timeoutMs = (int)Math.Max(1000, options.Timeout.TotalMilliseconds);
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(timeoutMs);
+        // Apply the timeout to the stdin write too: a child that stops reading can
+        // otherwise block this request forever, bypassing OpenCode:Timeout.
+        try
+        {
+            await proc.StandardInput.WriteAsync(prompt.AsMemory(), timeoutCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            TryKill(proc);
+            await WaitForExitBestEffortAsync(proc);
+            if (cancellationToken.IsCancellationRequested) throw;
+            throw new OpenCodeCliException("opencode.exe timed out while receiving the prompt.", 504);
+        }
+        catch (IOException) { /* process exited before stdin was written */ }
+        finally
+        {
+            try { proc.StandardInput.Close(); } catch { /* ignore */ }
+        }
 
         try
         {
@@ -159,18 +195,61 @@ public sealed class OpenCodeChatClient : IOpenCodeChatClient
         }
         catch (OperationCanceledException)
         {
-            try { proc.Kill(entireProcessTree: true); } catch { }
+            TryKill(proc);
+            await WaitForExitBestEffortAsync(proc);
             if (cancellationToken.IsCancellationRequested) throw;
             throw new OpenCodeCliException("opencode.exe timed out.", 504);
         }
 
-        if (stdoutCapReached) throw new OpenCodeCliException("opencode.exe returned too much output.", 502);
+        if (stdout.CapReached) throw new OpenCodeCliException("opencode.exe returned too much output.", 502);
 
         var stderrText = stderr.ToString();
         var detected = DetectOpenCodeCliError(stderrText);
         if (detected != null) throw new OpenCodeCliException(detected.Value.Message, detected.Value.Status);
 
         return (stdout.ToString(), stderrText, proc.ExitCode);
+    }
+
+    private static void TryKill(Process proc)
+    {
+        try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
+    }
+
+    private static async Task WaitForExitBestEffortAsync(Process proc)
+    {
+        try
+        {
+            using var grace = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await proc.WaitForExitAsync(grace.Token);
+        }
+        catch { /* best effort */ }
+    }
+
+    /// <summary>Bounded, synchronized collector for asynchronous process output.</summary>
+    private sealed class OutputBuffer
+    {
+        private readonly object _sync = new();
+        private readonly StringBuilder _buffer = new();
+
+        public bool CapReached { get { lock (_sync) return _capReached; } }
+        private bool _capReached;
+
+        public bool AppendLine(string value)
+        {
+            lock (_sync)
+            {
+                if (_capReached) return false;
+                if (_buffer.Length + value.Length + 2 > MaxOutputChars)
+                {
+                    _capReached = true;
+                    return true;
+                }
+                _buffer.AppendLine(value);
+                return false;
+            }
+        }
+
+        public override string ToString() { lock (_sync) return _buffer.ToString(); }
     }
 
     /// <summary>Extract concatenated text parts from `opencode run --format json` JSONL events.</summary>

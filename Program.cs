@@ -1,5 +1,4 @@
-﻿using System.Text.Encodings.Web;
-using System.Text.Json;
+﻿using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.RateLimiting;
 using RAG.Knowledge.AI.Application;
@@ -26,7 +25,6 @@ builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.DictionaryKeyPolicy = JsonNamingPolicy.CamelCase;
     options.SerializerOptions.PropertyNameCaseInsensitive = true;
     options.SerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
-    options.SerializerOptions.Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping;
     options.SerializerOptions.UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow;
     options.SerializerOptions.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
 });
@@ -52,7 +50,7 @@ var resilience = builder.Configuration.GetSection(ResilienceOptions.SectionName)
 var openCodeCfg = builder.Configuration.GetSection(OpenCodeOptions.SectionName).Get<OpenCodeOptions>() ?? new OpenCodeOptions();
 var qdrantCfg = builder.Configuration.GetSection(QdrantOptions.SectionName).Get<QdrantOptions>() ?? new QdrantOptions();
 
-// Qdrant resilient HTTP
+// Qdrant resilient HTTP — one canonical client for the store and health check.
 builder.Services.AddHttpClient("Qdrant", c =>
 {
     c.BaseAddress = new Uri(qdrantCfg.BaseUrl);
@@ -67,12 +65,6 @@ builder.Services.AddHttpClient("Qdrant", c =>
     o.CircuitBreaker.SamplingDuration = TimeSpan.FromSeconds(Math.Max(resilience.CircuitBreakerSamplingSeconds, resilience.TimeoutPerAttemptSeconds * 2 + 1));
 });
 
-builder.Services.AddHttpClient<QdrantVectorStore>(c =>
-{
-    c.BaseAddress = new Uri(qdrantCfg.BaseUrl);
-    if (!string.IsNullOrWhiteSpace(qdrantCfg.ApiKey)) c.DefaultRequestHeaders.TryAddWithoutValidation("api-key", qdrantCfg.ApiKey);
-}).AddStandardResilienceHandler();
-
 // opencode.exe chat (no HTTP LLM server)
 builder.Services.AddSingleton<IOpenCodeChatClient, OpenCodeChatClient>();
 
@@ -85,6 +77,10 @@ builder.Services.AddSingleton<IEmbeddingGenerator>(sp =>
         sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<RetrievalOptions>>(),
         sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<OpenCodeOptions>>()));
 
+builder.Services.AddSingleton<QdrantVectorStore>(sp => new QdrantVectorStore(
+    sp.GetRequiredService<IHttpClientFactory>().CreateClient("Qdrant"),
+    sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<QdrantOptions>>(),
+    sp.GetRequiredService<ILogger<QdrantVectorStore>>()));
 builder.Services.AddSingleton<IVectorStore>(sp => sp.GetRequiredService<QdrantVectorStore>());
 
 // Caching
@@ -127,18 +123,37 @@ builder.Services.AddHttpClient<RAG.Knowledge.AI.Infrastructure.Api.ApiClient>(c 
 // OpenAPI
 builder.Services.AddOpenApi();
 
-// Rate limiting + CORS
+// Rate limiting: partition by client so one caller cannot exhaust everyone's quota.
 var rl = builder.Configuration.GetSection(RateLimitingOptions.SectionName).Get<RateLimitingOptions>() ?? new RateLimitingOptions();
 builder.Services.AddRateLimiter(o =>
 {
     o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-    o.AddFixedWindowLimiter("fixed", x =>
+    o.OnRejected = (context, _) =>
     {
-        x.PermitLimit = rl.PermitLimit; x.Window = TimeSpan.FromSeconds(rl.WindowSeconds);
-        x.QueueLimit = rl.QueueLimit; x.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
-    });
+        context.HttpContext.Response.Headers.RetryAfter = rl.WindowSeconds.ToString();
+        return ValueTask.CompletedTask;
+    };
+    o.AddPolicy<string>("fixed", ctx =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = rl.PermitLimit,
+                Window = TimeSpan.FromSeconds(rl.WindowSeconds),
+                QueueLimit = rl.QueueLimit,
+                QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                AutoReplenishment = true
+            }));
 });
-builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader()));
+
+// CORS: explicit allowlist only. Same-origin Blazor UI needs no CORS at all.
+var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>()
+    ?? Array.Empty<string>();
+builder.Services.AddCors(o => o.AddDefaultPolicy(p =>
+{
+    if (allowedOrigins.Length > 0)
+        p.WithOrigins(allowedOrigins).AllowAnyMethod().AllowAnyHeader();
+}));
 
 // Upload limits
 builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(o =>
@@ -149,6 +164,7 @@ builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = 32L * 1024 *
 
 var app = builder.Build();
 
+if (!app.Environment.IsDevelopment()) app.UseHsts();
 app.UseExceptionHandler();
 app.UseStatusCodePages();
 app.UseCors();
@@ -157,6 +173,8 @@ app.UseRateLimiter();
 
 app.MapHealthEndpoints();
 app.MapGroup("/api/v1").MapChatEndpoints().MapDocumentEndpoints().RequireRateLimiting("fixed");
+
+if (app.Environment.IsDevelopment()) app.MapOpenApi();
 
 app.UseAntiforgery();
 app.MapRazorComponents<RAG.Knowledge.AI.Components.App>().AddInteractiveServerRenderMode();

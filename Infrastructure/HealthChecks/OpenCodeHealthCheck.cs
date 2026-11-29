@@ -31,12 +31,28 @@ public sealed class OpenCodeHealthCheck : IHealthCheck
 
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             cts.CancelAfter(TimeSpan.FromSeconds(5));
-            await proc.WaitForExitAsync(cts.Token);
-            var output = await proc.StandardOutput.ReadToEndAsync(cts.Token);
+
+            // Drain both pipes while the process runs; reading only after exit can deadlock.
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
+            var stderrTask = proc.StandardError.ReadToEndAsync(cts.Token);
+
+            try
+            {
+                await proc.WaitForExitAsync(cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
+                return HealthCheckResult.Unhealthy("opencode.exe --version timed out.");
+            }
+
+            var output = await stdoutTask;
+            var errors = await stderrTask;
+            var detail = string.IsNullOrWhiteSpace(output) ? errors.Trim() : output.Trim();
 
             return proc.ExitCode == 0
-                ? HealthCheckResult.Healthy($"opencode.exe reachable ({output.Trim()}).")
-                : HealthCheckResult.Unhealthy($"opencode.exe --version exit {proc.ExitCode}.");
+                ? HealthCheckResult.Healthy($"opencode.exe reachable ({detail}).")
+                : HealthCheckResult.Unhealthy($"opencode.exe --version exit {proc.ExitCode}: {detail}");
         }
         catch (Exception ex) { return HealthCheckResult.Unhealthy("opencode.exe unreachable.", ex); }
     }

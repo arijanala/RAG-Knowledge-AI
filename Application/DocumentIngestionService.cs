@@ -1,4 +1,5 @@
-﻿using System.Diagnostics;
+﻿using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using RAG.Knowledge.AI.Common;
@@ -14,6 +15,8 @@ namespace RAG.Knowledge.AI.Application;
 
 public sealed class DocumentIngestionService : IDocumentIngestionService
 {
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> DocumentLocks = new();
+
     private readonly IPdfTextExtractor _pdf;
     private readonly ITextChunker _chunker;
     private readonly IEmbeddingGenerator _embeddings;
@@ -50,37 +53,44 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
     {
         var sw = Stopwatch.StartNew();
         var warnings = new List<string>();
-        string fileName = Path.GetFileName(request.FileName);
+        string fileName = Path.GetFileName(request.FileName).Replace('\\', '/').Split('/').Last();
         string? documentId = null;
+        SemaphoreSlim? documentLock = null;
 
         try
         {
-            // 1. Extract cleaned pages.
-            var content = _pdf.Extract(request.PdfStream, request.MaxPages);
+            // 1. Extract cleaned pages (CPU-bound: keep it off the request thread).
+            var content = await Task.Run(() => _pdf.Extract(request.PdfStream, request.MaxPages), cancellationToken);
             if (content.Pages.Count == 0)
                 return Result<IndexOutcome>.Failure("No extractable text was found in the PDF.", ResultErrorKind.Validation);
 
             // 2. Chunk (token-aware, cross-page).
-            var chunks = _chunker.ChunkDocument(content.Pages, _chunking);
+            var chunks = await Task.Run(() => _chunker.ChunkDocument(content.Pages, _chunking), cancellationToken);
             if (chunks.Count == 0)
                 return Result<IndexOutcome>.Failure("No chunks were produced from the PDF.", ResultErrorKind.Validation);
             if (_chunking.MaxChunks > 0 && chunks.Count >= _chunking.MaxChunks)
                 warnings.Add($"Chunk count capped at {_chunking.MaxChunks}.");
 
-            // 3. Stable document id + hash + version.
-            // documentId is independent of content hash so re-indexing changed same-name files targets the old document.
-            var fullText = string.Join("\n", content.Pages.Select(p => p.Text));
-            var documentHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fullText)));
+            // 3. Stable document id + hash of what is actually indexed.
+            var hashInput = string.Join("\n", chunks.Select(c => c.Text))
+                + $"\n{_chunking.ChunkSizeTokens}:{_chunking.ChunkOverlapTokens}";
+            var documentHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(hashInput)));
             var tenantKey = request.TenantId ?? "";
             documentId = request.DocumentId
                 ?? StableGuid.FromName($"doc:{tenantKey}:{fileName}").ToString();
+
+            // Serialize delete+upsert per document so concurrent reindexes cannot
+            // interleave, and so rollback cannot delete another request's points.
+            var pendingLock = DocumentLocks.GetOrAdd($"{tenantKey}:{documentId}", _ => new SemaphoreSlim(1, 1));
+            await pendingLock.WaitAsync(cancellationToken);
+            documentLock = pendingLock;
 
             // 4. Ensure collection + atomic-ish re-index.
             await _store.EnsureCollectionAsync(cancellationToken);
             if (request.Reindex)
             {
-                try { await _store.DeleteDocumentAsync(documentId, request.TenantId, cancellationToken); }
-                catch (Exception ex) { _log.LogWarning(ex, "Pre-delete for reindex of {DocumentId} failed.", documentId); warnings.Add("Could not pre-clear existing chunks; duplicates possible."); }
+                // A failed pre-delete would leave stale chunks from a shorter previous version.
+                await _store.DeleteDocumentAsync(documentId, request.TenantId, cancellationToken);
             }
 
             // 5. Batch embed + upsert with bounded concurrency.
@@ -140,8 +150,8 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
             }
             catch
             {
-                // rollback partial indexing
-                try { await _store.DeleteDocumentAsync(documentId, request.TenantId, cancellationToken); }
+                // Compensating cleanup must not reuse a token that was just cancelled.
+                try { await _store.DeleteDocumentAsync(documentId, request.TenantId, CancellationToken.None); }
                 catch (Exception ex) { _log.LogWarning(ex, "Rollback delete for {DocumentId} failed.", documentId); }
                 throw;
             }
@@ -159,10 +169,15 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
                 ElapsedMs: sw.ElapsedMilliseconds,
                 Warnings: warnings));
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             _log.LogError(ex, "Indexing failed for {FileName}.", fileName);
             return Result<IndexOutcome>.Failure(ex.Message, Classify(ex));
+        }
+        finally
+        {
+            documentLock?.Release();
         }
     }
 
@@ -172,7 +187,8 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
     private static ResultErrorKind Classify(Exception ex) => ex switch
     {
         InvalidDataException => ResultErrorKind.Validation,
-        InvalidOperationException => ResultErrorKind.Validation,
+        ArgumentException => ResultErrorKind.Validation,
+        InvalidOperationException => ResultErrorKind.Transient,
         OperationCanceledException => ResultErrorKind.Transient,
         HttpRequestException => ResultErrorKind.Transient,
         _ => ResultErrorKind.Unknown

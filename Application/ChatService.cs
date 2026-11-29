@@ -1,5 +1,6 @@
 ﻿using System.Diagnostics;
 using RAG.Knowledge.AI.Contracts;
+using RAG.Knowledge.AI.Infrastructure.Chunking;
 using RAG.Knowledge.AI.Infrastructure.OpenCode;
 using RAG.Knowledge.AI.Options;
 using Microsoft.Extensions.Options;
@@ -9,12 +10,14 @@ namespace RAG.Knowledge.AI.Application;
 public sealed class ChatService : IChatService
 {
     private readonly IOpenCodeChatClient _chat;
+    private readonly ITokenCounter _tokens;
     private readonly OpenCodeOptions _options;
     private readonly ILogger<ChatService> _log;
 
-    public ChatService(IOpenCodeChatClient chat, IOptions<OpenCodeOptions> options, ILogger<ChatService> log)
+    public ChatService(IOpenCodeChatClient chat, ITokenCounter tokens, IOptions<OpenCodeOptions> options, ILogger<ChatService> log)
     {
         _chat = chat;
+        _tokens = tokens;
         _options = options.Value;
         _log = log;
     }
@@ -23,54 +26,109 @@ public sealed class ChatService : IChatService
     {
         var sw = Stopwatch.StartNew();
 
+        if (request.Message.Length > _options.MaxQueryLength)
+            throw new ChatGenerationException($"Message exceeds the {_options.MaxQueryLength}-character limit.");
+
         var messages = new List<ChatMessage>();
         if (!string.IsNullOrWhiteSpace(request.System))
+        {
+            if (request.System.Length > _options.MaxQueryLength)
+                throw new ChatGenerationException($"System prompt exceeds the {_options.MaxQueryLength}-character limit.");
             messages.Add(new ChatMessage("system", request.System));
+        }
         messages.Add(new ChatMessage("user", request.Message));
 
+        // Client-supplied generation parameters are clamped server-side; callers cannot
+        // request unbounded work even though the CLI does not apply these flags today.
         var opts = new ChatOptions(
-            NumPredict: request.NumPredict ?? _options.NumPredict,
+            NumPredict: request.NumPredict is > 0 and <= 4096
+                ? request.NumPredict.Value
+                : _options.NumPredict,
             NumCtx: _options.NumCtx,
-            Temperature: request.Temperature ?? _options.Temperature);
+            Temperature: request.Temperature is >= 0 and <= 1
+                ? request.Temperature.Value
+                : _options.Temperature);
 
         var model = _options.Model;
-        ChatResult result;
+        string? fallback = !string.IsNullOrWhiteSpace(_options.FallbackModel) && _options.FallbackModel != model
+            ? _options.FallbackModel!
+            : null;
+        bool fallbackTried = false;
+        ChatResult? result = null;
+
         try
         {
-            result = await _chat.ChatAsync(model, messages, opts, think: _options.Think, cancellationToken);
+            // Standalone chat does not need reasoning tokens; skip --thinking to cut latency.
+            result = await _chat.ChatAsync(model, messages, opts, think: false, cancellationToken);
         }
-        catch (Exception ex) when (!string.IsNullOrWhiteSpace(_options.FallbackModel) && _options.FallbackModel != model)
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (fallback is not null)
         {
-            _log.LogWarning(ex, "Primary chat model {Model} failed; falling back to {Fallback}.", model, _options.FallbackModel);
-            result = await _chat.ChatAsync(_options.FallbackModel!, messages, opts, think: _options.Think, cancellationToken);
-            model = _options.FallbackModel!;
+            _log.LogWarning(ex, "Primary chat model {Model} failed; falling back to {Fallback}.", model, fallback);
+            try
+            {
+                result = await _chat.ChatAsync(fallback!, messages, opts, think: false, cancellationToken);
+                model = fallback!;
+                fallbackTried = true;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception fallbackEx)
+            {
+                _log.LogError(fallbackEx, "Fallback chat model {Fallback} failed.", fallback);
+                throw;
+            }
         }
 
-        // Retry once on EMPTY answer only (no num_predict doubling; CPU latency + cap matter). Not on truncation.
-        if (string.IsNullOrWhiteSpace(result.Answer))
+        // Retry once on an empty answer only. A failed retry must not erase a usable result.
+        if (result is not null && string.IsNullOrWhiteSpace(result.Answer))
         {
-            var retry = await _chat.ChatAsync(model, messages, opts, think: _options.Think, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(retry.Answer)) result = retry;
+            try
+            {
+                var retry = await _chat.ChatAsync(model, messages, opts, think: false, cancellationToken);
+                if (!string.IsNullOrWhiteSpace(retry.Answer)) result = retry;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "Retry for {Model} failed; keeping the primary response.", model);
+            }
         }
 
-        var answer = result.Answer;
-        if (string.IsNullOrWhiteSpace(answer))
+        if (result is not null && string.IsNullOrWhiteSpace(result.Answer) && fallback is not null && !fallbackTried)
+        {
+            _log.LogWarning("Primary chat model returned no answer; trying fallback {Fallback}.", fallback);
+            try
+            {
+                result = await _chat.ChatAsync(fallback!, messages, opts, think: false, cancellationToken);
+                model = fallback!;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "Fallback chat model {Fallback} failed.", fallback);
+            }
+        }
+
+        if (result is null || string.IsNullOrWhiteSpace(result.Answer))
             throw new ChatGenerationException("Model returned an empty answer after retry.");
 
         sw.Stop();
-        var tokPerSec = result.EvalDurationNs > 0
-            ? Math.Round(result.GeneratedTokens / (result.EvalDurationNs / 1_000_000_000.0), 2) : 0;
+        var generated = result.GeneratedTokens > 0
+            ? result.GeneratedTokens
+            : _tokens.CountTokens(result.Answer);
+        var seconds = sw.Elapsed.TotalSeconds;
+        var tokPerSec = seconds > 0 ? Math.Round(generated / seconds, 2) : 0;
 
         return new ChatResponse(
-            Answer: answer,
+            Answer: result.Answer,
             Model: model,
             Performance: new PerformanceMeta(
                 TotalTimeMs: sw.ElapsedMilliseconds,
                 EmbeddingTimeMs: 0,
                 RetrievalTimeMs: 0,
-                GenerationTimeMs: result.EvalDurationNs / 1_000_000,
+                GenerationTimeMs: sw.ElapsedMilliseconds,
                 PromptTokens: result.PromptTokens,
-                GeneratedTokens: result.GeneratedTokens,
+                GeneratedTokens: generated,
                 TokensPerSecond: tokPerSec));
     }
 }

@@ -28,7 +28,8 @@ fi
 
 docker volume create qdrant_storage >/dev/null
 docker ps -a --format '{{.Names}}' | grep -qx qdrant && docker start qdrant >/dev/null || \
-  docker run -d --name qdrant -p 6333:6333 -p 6334:6334 -v qdrant_storage:/qdrant/storage qdrant/qdrant >/dev/null
+  # Local development only: bind to loopback; production needs a private network + API key.
+  docker run -d --name qdrant -p 127.0.0.1:6333:6333 -v qdrant_storage:/qdrant/storage qdrant/qdrant >/dev/null
 
 dotnet restore RAG.Knowledge.AI.slnx
 dotnet build   RAG.Knowledge.AI.slnx -c Release --no-restore

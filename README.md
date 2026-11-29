@@ -6,13 +6,39 @@ The current implementation accepts PDF documents, extracts their text, splits it
 
 > **Project status:** The local indexing, vector storage, semantic search, and RAG question-answering flow have been tested with pdf files.
 
+## Production readiness (read before exposing this service)
+
+**This build is still not safe to expose to an untrusted network.** The following are deliberate, unresolved blockers — not oversights:
+
+| Blocker | Status | Required before production |
+|---|---|---|
+| Authentication / authorization | **Not implemented** | Add JWT/OIDC or an API-key scheme; protect `/api/v1`, Blazor routes, and health/OpenAPI endpoints as appropriate. |
+| Tenant isolation | **Client-asserted** | Derive `tenantId` from an authenticated principal; reject client-supplied tenant IDs; add integration tests for cross-tenant access. |
+| Qdrant hardening | **Dev setup only** | Private network + `Qdrant__ApiKey` from a secret store; never publish Qdrant ports to the host network. |
+| Secrets | **None** | Move CLI credentials and Qdrant keys to a secret manager. |
+| Durable indexing queue | **In-process** | Move job state off-process for multi-instance deployments. |
+| Learned embeddings | **Hashing embedder** | Replace `IEmbeddingGenerator` and use a versioned Qdrant collection. |
+| Hybrid/rerank options | **Accepted but ignored** | Either implement in `QdrantVectorStore` or remove the settings. |
+
+Hardening already applied in this revision:
+
+- Fixed the unconditional second CLI invocation on every `/ask` (a stray `` `n `` had commented out the empty-answer guard).
+- Citations are validated against the chunks actually sent to the model, and `AskResponse.Citations` maps labels to source metadata.
+- Search cache keys are canonical JSON + SHA-256 (no ambiguous colon-delimited collisions across queries/filters).
+- Evidence is delimited/escaped and untrusted-data rules are placed last in the prompt.
+- OpenCode CLI processes are concurrency-bounded, timeout applies to stdin, output buffers are synchronized, and timeouts kill the process tree.
+- Qdrant scroll offsets preserve their JSON type; document lookups are filtered server-side; payload-index failures are logged.
+- Config values are validated at startup; query/system-prompt lengths, score thresholds, uploads, preview size, and the async indexing queue are bounded.
+- Rate limiting is partitioned by client IP with `Retry-After`; CORS uses an explicit allowlist; error responses no longer expose internal exception text.
+- Container runs as a non-root user with a liveness probe on `/live`; development scripts bind Qdrant to loopback.
+
 ## 1. Architecture
 
 ```mermaid
 flowchart TD
     A[PDF upload] --> B[.NET 10 Web API]
     B --> C[PdfPig: extract text]
-    C --> D[Chunk text: 1000 chars, 150 overlap]
+    C --> D[Chunk text: 384 tokens, 64-token overlap]
     D --> E[Local hashing embedder]
     E --> F[768-dimensional vectors]
     F --> G[Qdrant: knowledge_chunks]
@@ -171,33 +197,30 @@ dotnet run --urls http://localhost:5080
 The API should listen on:
 
 ```text
-http://localhost:5080
+http://localhost:5085
 ```
 
-Test the health endpoint:
+Test the liveness endpoint:
 
 ```powershell
-Invoke-RestMethod -Uri "http://localhost:5080/"
+Invoke-RestMethod -Uri "http://localhost:5085/live"
 ```
 
-Expected response:
-
-```json
-{
-  "message": "Knowledge Assistant API is running!"
-}
-```
+Use `/health` and `/ready` for dependency checks; `/live` is process-level only.
 
 Keep the terminal running while testing the endpoints.
 
 ## 8. API endpoints
 
+All API routes below are prefixed with `/api/v1`.
+
 | Method | Endpoint | Purpose |
 |---|---|---|
-| `GET` | `/` | Health check |
+| `GET` | `/live`, `/health`, `/ready` | Liveness / dependency health |
 | `POST` | `/chat` | Send a message directly to OpenCode CLI |
 | `POST` | `/documents/preview` | Extract PDF text and preview chunks without indexing |
 | `POST` | `/documents/index` | Extract, chunk, embed, and store a PDF |
+| `POST` | `/documents/index/async` | Queue a PDF for background indexing |
 | `POST` | `/documents/search` | Retrieve similar document chunks |
 | `POST` | `/documents/ask` | Retrieve passages and generate an answer using OpenCode CLI |
 
@@ -207,7 +230,7 @@ PDF endpoints accept a multipart form upload with the field name `file`.
 
 ```powershell
 curl.exe -X POST `
-  http://localhost:5080/documents/preview `
+  http://localhost:5085/api/v1/documents/preview `
   -F "file=@C:\path\to\document.pdf;type=application/pdf"
 ```
 
@@ -219,7 +242,7 @@ Example using the development CV:
 
 ```powershell
 curl.exe -X POST `
-  http://localhost:5080/documents/index `
+  http://localhost:5085/api/v1/documents/index `
   -F "file=@C:\Users\projects\RAG.Knowledge.AI\docs\Instructions.pdf;type=application/pdf"
 ```
 
@@ -227,7 +250,7 @@ The indexing endpoint:
 
 1. Validates the uploaded PDF.
 2. Extracts text page by page with PdfPig.
-3. Splits text into chunks of approximately 1,000 characters with 150 characters of overlap, preferring word boundaries.
+3. Splits text into token-aware chunks (384 tokens with 64-token overlap by default), preferring word boundaries.
 4. Embeds chunks with the local `hashing embedder`.
 5. Stores the vectors and payload metadata in Qdrant.
 
@@ -242,7 +265,7 @@ $body = @{
 } | ConvertTo-Json
 
 Invoke-RestMethod `
-    -Uri "http://localhost:5080/documents/search" `
+    -Uri "http://localhost:5085/api/v1/documents/search" `
     -Method POST `
     -ContentType "application/json" `
     -Body $body
@@ -261,7 +284,7 @@ $body = @{
 } | ConvertTo-Json
 
 Invoke-RestMethod `
-    -Uri "http://localhost:5080/documents/ask" `
+    -Uri "http://localhost:5085/api/v1/documents/ask" `
     -Method POST `
     -ContentType "application/json" `
     -Body $body
@@ -362,13 +385,13 @@ Before `git add .`, inspect `git status` and confirm that the CV PDF, secrets, g
 
 - The current implementation is a local development setup; it is not yet a production deployment guide. Service URLs/model/Qdrant settings are configuration (`OpenCode:*`, `Qdrant:*`, `App:ApiBaseUrl`), not hard-coded; production auth/secrets are not included.
 - **Embeddings are not learned embeddings.** `HashingEmbeddingGenerator` uses deterministic FNV-1a bag-of-words + char trigrams, token weight `1.0`, trigram weight `0.3`, signed hashing, L2 normalization, `Qdrant:VectorSize=768`, cosine. No Ollama `nomic-embed-text`, no OpenCode embedding model. Retrieval quality depends on chunk boundaries, hashing collisions, chunking, `ScoreThreshold`, `DefaultLimit`/`MaxLimit`, `MaxContextTokens`, and `Hybrid`/`Rerank` settings. `Rerank=true` is not applied in `RagService`.
-- **OpenCode generation limits are CLI/provider limits, not Ollama `num_predict`.** `OpenCode:Think=true`, `opencode run --thinking`, no `num_predict`/`num_ctx` CLI flags, no token-cap prompt injection, `NumPredict=0`, `NumCtx=0`, `OpenCode:MaxQueryLength=int.MaxValue`. `OpenCode:NumPredict`/`NumCtx` are API-compatibility fields, not applied. `OpenCode:Temperature` is passed in `ChatOptions` but not applied to `opencode.exe`. Provider/cloud rate limits and context limits still apply. `OpenCodeChatClient` reports `Truncated=false`, `DoneReason="stop"`; `MaxOutputChars=200_000`, `OpenCode:Timeout=00:02:00`, `OpenCode:MaxConcurrency`, `FallbackModel`, output-kill/timeout still apply. `ReasoningStripper` strips chain-of-thought from final output.
-- **RAG prompt still constrains output style.** `Rag:SystemPrompt` asks concise evidence-based answers, `Rag:NumPredict` is not applied, `Rag:MaxContextTokens`, `Rag:CitationStyle`; `OpenCodeOptions.MaxQueryLength` no longer limits `/chat`, but `DocumentEndpoints` `/documents/*` still uses `MaxQueryLength`, `Retrieval:MaxLimit`, `Pdf:MaxFileSizeMb`, `Pdf:MaxPages`, `Pdf:MaxChunks`, `Chunking:*`, upload `32 MB`, `RateLimiting`, etc.
-- **Document re-indexing:** `DocumentId` is stable `StableGuid.FromName("doc:{tenantId}:{fileName}")`, independent of `documentHash`; explicit `DocumentId` overrides. `/documents/index` reindexes (`Reindex=true`, predelete + rollback) same `documentId`. Changed same-name file keeps ID, old chunks are deleted before new upsert, `documentHash` payload updates; atomicity is “atomic-ish”, not transactional. `DocumentVersion` defaults `1` and is stored; `tenantId` scoping exists, `documentId`/point IDs include `tenantId`, UI uses `null`.
+- **OpenCode generation limits are CLI/provider limits, not Ollama `num_predict`.** `OpenCode:Think=true` applies to `/ask` (RAG) only; `/chat` deliberately runs without `--thinking` to reduce latency. No `num_predict`/`num_ctx` CLI flags and no enforced output-token cap. `OpenCode:MaxQueryLength=8000` is enforced by `/chat` and `/documents/*`; client-supplied generation parameters are clamped server-side. `OpenCode:NumPredict`/`NumCtx`/`Temperature` are API-compatibility fields not applied by the CLI. Token counts in responses are estimates when the CLI reports none. Provider/cloud rate limits and context limits still apply. `OpenCodeChatClient` reports `Truncated=false`, `DoneReason="stop"`; `MaxOutputChars=200_000`, `OpenCode:Timeout=00:02:00`, `OpenCode:MaxConcurrency` (process gate), `FallbackModel`, output-kill/timeout still apply. `ReasoningStripper` strips chain-of-thought from final output.
+- **RAG prompt still constrains output style.** `Rag:SystemPrompt` asks concise evidence-based answers, `Rag:NumPredict` is not applied; `Rag:MaxContextTokens` is now reserved against the system prompt and question before packing evidence. `Rag:CitationStyle` is a display hint only. Untrusted text is escaped and delimited, with the "treat as data" rules repeated last in the user prompt. Input limits: `OpenCode:MaxQueryLength`, `Retrieval:MaxLimit`, score threshold `[0,1]`, `Pdf:MaxFileSizeMb`, `Pdf:MaxPages`, `Chunking:MaxChunks`, upload `32 MB`, bounded async queue, per-client `RateLimiting`, and explicit CORS allowlist.
+- **Document re-indexing:** `DocumentId` is stable `StableGuid.FromName("doc:{tenantId}:{fileName}")`, independent of `documentHash`; explicit `DocumentId` overrides. `/documents/index` reindexes (`Reindex=true`, predelete + rollback) same `documentId`. A failed pre-delete now aborts instead of leaving stale chunks; delete+upsert is serialized per document; rollback uses a non-cancelled token. `documentHash` covers the emitted chunks plus chunking settings. Point IDs remain `{documentId}:{chunkIndex}` (tenant is **not** part of the point ID — changing it requires a reindex). Atomicity is “atomic-ish”, not transactional. `tenantId` filtering is client-supplied and the UI passes `null`.
 - PDF text extraction can contain encoding or spacing artifacts; scanned PDFs need OCR (`Pdf:OcrFallback` exists but OCR not implemented).
 - Similarity scores are not calibrated confidence; source passages are returned, not guaranteed citation correctness.
 - **Multi-file/folder UI:** `/index` supports PDF file(s) + folder via `webkitdirectory`, sequential `POST /documents/index`; **C# `/documents/index` API remains single-file `IFormFile file`**; preview UI previews all selected; `/documents/preview` API remains single-file. `/documents/index/async` remains single-file. Per-file `20 MB` UI cap; total request `32 MB`.
-- `Dockerfile` builds app but does not install `opencode`; Qdrant + OpenCode CLI must be reachable. `setup.*` only checks OpenCode, doesn’t install/auth. `App:ApiBaseUrl` must match in-container port.
+- `Dockerfile` builds a non-root image with a `/live` health probe but does not install or authenticate `opencode`; Qdrant + OpenCode CLI must be reachable. `setup.*` only checks OpenCode, doesn't install/auth, and binds Qdrant to loopback. `App:ApiBaseUrl` must match the in-container port (set `App__ApiBaseUrl=http://localhost:8080`). `/openapi/v1.json` is mapped only in Development now.
 
 Possible next engineering tasks:
 

@@ -9,20 +9,19 @@ namespace RAG.Knowledge.AI.Infrastructure.Qdrant;
 
 public sealed class QdrantVectorStore : IVectorStore
 {
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
-    {
-        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-    };
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     private readonly HttpClient _http;
     private readonly QdrantOptions _options;
+    private readonly ILogger<QdrantVectorStore> _log;
     private readonly SemaphoreSlim _ensureLock = new(1, 1);
     private volatile bool _collectionReady;
 
-    public QdrantVectorStore(HttpClient http, IOptions<QdrantOptions> options)
+    public QdrantVectorStore(HttpClient http, IOptions<QdrantOptions> options, ILogger<QdrantVectorStore> log)
     {
         _http = http;
         _options = options.Value;
+        _log = log;
     }
 
     private string Collection => _options.CollectionName;
@@ -94,10 +93,13 @@ public sealed class QdrantVectorStore : IVectorStore
             };
             var body = new JsonObject { ["field_name"] = field, ["field_schema"] = schema };
             var resp = await _http.PutAsJsonAsync($"/collections/{Collection}/index", body, Json, cancellationToken);
-            // tolerate "already exists"
+            // Tolerate "already exists"; anything else degrades filtered queries and must be visible.
             if (!resp.IsSuccessStatusCode && resp.StatusCode != HttpStatusCode.Conflict)
             {
-                // Qdrant returns 200 even if already present in most versions; ignore soft failures here
+                var detail = await resp.Content.ReadAsStringAsync(cancellationToken);
+                _log.LogWarning(
+                    "Could not create Qdrant payload index {Field} on {Collection}: {Status} {Detail}",
+                    field, Collection, (int)resp.StatusCode, detail.Length > 300 ? detail[..300] : detail);
             }
         }
     }
@@ -209,12 +211,13 @@ public sealed class QdrantVectorStore : IVectorStore
         await EnsureCollectionAsync(cancellationToken);
 
         var docs = new Dictionary<string, DocumentInfo>();
-        string? offset = null;
+        JsonNode? offset = null;
+        int pages = 0;
 
         do
         {
             var body = new JsonObject { ["limit"] = 256, ["with_payload"] = true, ["with_vector"] = false };
-            if (offset != null) body["offset"] = offset;
+            if (offset is not null) body["offset"] = offset.DeepClone();
             if (tenantId != null)
                 body["filter"] = new JsonObject { ["must"] = new JsonArray { new JsonObject { ["key"] = "tenantId", ["match"] = new JsonObject { ["value"] = tenantId } } } };
 
@@ -241,16 +244,41 @@ public sealed class QdrantVectorStore : IVectorStore
                 }
                 else docs[docId] = existing with { ChunkCount = existing.ChunkCount + 1 };
             }
-            offset = result?["next_page_offset"]?.ToString();
-        } while (!string.IsNullOrEmpty(offset));
+            // Preserve the JSON type: string offsets must not be double-quoted.
+            offset = result?["next_page_offset"]?.DeepClone();
+            pages++;
+        } while (offset is not null && offset.GetValueKind() != JsonValueKind.Null && pages < 10_000);
 
         return docs.Values.OrderBy(d => d.FileName).ToList();
     }
 
     public async Task<DocumentInfo?> GetDocumentAsync(string documentId, string? tenantId, CancellationToken cancellationToken)
     {
-        var all = await ListDocumentsAsync(tenantId, cancellationToken);
-        return all.FirstOrDefault(d => d.DocumentId == documentId);
+        await EnsureCollectionAsync(cancellationToken);
+
+        var body = new JsonObject
+        {
+            ["limit"] = 1,
+            ["with_payload"] = true,
+            ["with_vector"] = false,
+            ["filter"] = BuildFilter(documentId, tenantId, null)
+        };
+        var resp = await _http.PostAsJsonAsync($"/collections/{Collection}/points/scroll", body, Json, cancellationToken);
+        resp.EnsureSuccessStatusCode();
+        var json = await resp.Content.ReadFromJsonAsync<JsonNode>(Json, cancellationToken);
+        var point = json?["result"]?["points"]?.AsArray().FirstOrDefault();
+        var payload = point?["payload"];
+        var foundId = Str(payload, "documentId");
+        if (foundId is null) return null;
+
+        return new DocumentInfo(
+            foundId,
+            Str(payload, "fileName"),
+            1,
+            Int(payload, "pageNumber"),
+            Str(payload, "documentHash"),
+            Int(payload, "documentVersion") ?? 1,
+            Str(payload, "tenantId"));
     }
 
     private static JsonObject? BuildFilter(string? documentId, string? tenantId, string? fileName)

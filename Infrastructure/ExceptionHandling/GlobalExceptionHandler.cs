@@ -1,5 +1,6 @@
 ﻿using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
+using RAG.Knowledge.AI.Infrastructure.OpenCode;
 
 namespace RAG.Knowledge.AI.Infrastructure.ExceptionHandling;
 
@@ -14,6 +15,7 @@ public sealed class GlobalExceptionHandler : IExceptionHandler
         int status = exception switch
         {
             Microsoft.AspNetCore.Http.BadHttpRequestException => 400,
+            OpenCodeCliException cli => cli.Status,
             OperationCanceledException when cancellationToken.IsCancellationRequested => 499,
             OperationCanceledException => 504,
             Polly.Timeout.TimeoutRejectedException => 504,
@@ -26,6 +28,9 @@ public sealed class GlobalExceptionHandler : IExceptionHandler
 
         var title = status switch
         {
+            400 => "Bad request",
+            429 => "Too many requests",
+            502 => "Bad gateway",
             499 => "Client closed request",
             504 => "Gateway timeout",
             503 => "External service unavailable",

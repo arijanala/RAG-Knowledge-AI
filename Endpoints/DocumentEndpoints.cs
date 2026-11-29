@@ -33,19 +33,25 @@ public static class DocumentEndpoints
                 using var stream = file.OpenReadStream();
                 var content = extractor.Extract(stream);
                 var docChunks = chunker.ChunkDocument(content.Pages, chunkingOptions.Value);
-                var chunks = docChunks
-                    .Select(c => new DocumentChunkDto(c.ChunkIndex, c.PageNumber, c.Text))
-                    .ToList();
+                var totalChunkCount = docChunks.Count;
+                var chunks = new List<DocumentChunkDto>();
+                int chars = 0;
+                foreach (var c in docChunks)
+                {
+                    if (chunks.Count >= 20 || chars + c.Text.Length > 20_000) break;
+                    chunks.Add(new DocumentChunkDto(c.ChunkIndex, c.PageNumber, c.Text));
+                    chars += c.Text.Length;
+                }
 
                 return Results.Ok(new PreviewResponse(
-                    FileName: Path.GetFileName(file.FileName),
+                    FileName: SafeFileName(file.FileName),
                     PageCount: content.PageCount,
                     TotalCharacters: content.TotalCharacters,
-                    ChunkCount: chunks.Count,
+                    ChunkCount: totalChunkCount,
                     Chunks: chunks));
             }
-            catch (InvalidDataException ex) { return Results.UnprocessableEntity(new { error = "Could not process the PDF.", detail = ex.Message }); }
-            catch (Exception) { return Results.UnprocessableEntity(new { error = "Could not process the PDF." }); }
+            catch (InvalidDataException) { return Results.UnprocessableEntity(new { error = "Could not process the PDF.", code = "INVALID_PDF" }); }
+            catch (Exception) { return Results.UnprocessableEntity(new { error = "Could not process the PDF.", code = "PDF_PROCESSING_FAILED" }); }
         })
         .DisableAntiforgery();
 
@@ -62,13 +68,13 @@ public static class DocumentEndpoints
             using var stream = file.OpenReadStream();
             var result = await ingestion.IndexPdfAsync(new IndexPdfRequest(
                 PdfStream: stream,
-                FileName: Path.GetFileName(file.FileName),
+                FileName: SafeFileName(file.FileName),
                 ContentType: file.ContentType), cancellationToken);
 
             return result.IsSuccess
                 ? Results.Ok(ToIndexResponse(result.Value!))
                 : result.Kind == RAG.Knowledge.AI.Common.ResultErrorKind.Validation
-                    ? Results.UnprocessableEntity(new { error = result.Error })
+                    ? Results.UnprocessableEntity(new { error = "The document could not be indexed.", code = "INVALID_PDF" })
                     : Results.Problem(title: "Document indexing failed", statusCode: 500);
         })
         .DisableAntiforgery();
@@ -92,7 +98,9 @@ public static class DocumentEndpoints
             }
 
             var jobId = Guid.NewGuid().ToString("N");
-            await queue.EnqueueAsync(new IndexingJobRequest(jobId, bytes, Path.GetFileName(file.FileName), null, null), cancellationToken);
+            var accepted = queue.TryEnqueue(new IndexingJobRequest(jobId, bytes, SafeFileName(file.FileName), null, null));
+            if (!accepted)
+                return Results.Problem(title: "Indexing queue is full", statusCode: StatusCodes.Status503ServiceUnavailable);
 
             return Results.Accepted($"/api/v1/documents/index/jobs/{jobId}", new { jobId, status = "Queued" });
         })
@@ -116,7 +124,7 @@ public static class DocumentEndpoints
             IOptions<RetrievalOptions> retrieval,
             CancellationToken cancellationToken) =>
         {
-            var invalid = ValidateQuery(request.Query, options.Value.MaxQueryLength, request.Limit, retrieval.Value.MaxLimit);
+            var invalid = ValidateQuery(request.Query, options.Value.MaxQueryLength, request.Limit, retrieval.Value.MaxLimit, request.ScoreThreshold);
             if (invalid != null) return invalid;
             var response = await search.SearchAsync(request, cancellationToken);
             return Results.Ok(response);
@@ -130,7 +138,7 @@ public static class DocumentEndpoints
             IOptions<RetrievalOptions> retrieval,
             CancellationToken cancellationToken) =>
         {
-            var invalid = ValidateQuery(request.Query, options.Value.MaxQueryLength, request.Limit, retrieval.Value.MaxLimit);
+            var invalid = ValidateQuery(request.Query, options.Value.MaxQueryLength, request.Limit, retrieval.Value.MaxLimit, request.ScoreThreshold);
             if (invalid != null) return invalid;
             var response = await rag.AskAsync(request, cancellationToken);
             return Results.Ok(response);
@@ -143,6 +151,9 @@ public static class DocumentEndpoints
             CancellationToken cancellationToken) =>
         {
             var deleted = await ingestion.DeleteDocumentAsync(documentId, null, cancellationToken);
+            if (deleted == 0)
+                return Results.NotFound(new { error = "Document not found in the index." });
+
             return Results.Ok(new DeleteDocumentResponse(documentId, deleted, "Document removed from the index."));
         });
 
@@ -162,15 +173,20 @@ public static class DocumentEndpoints
         return group;
     }
 
-    private static IResult? ValidateQuery(string? query, int maxQueryLength, int? limit, int maxLimit)
+    private static IResult? ValidateQuery(string? query, int maxQueryLength, int? limit, int maxLimit, double? scoreThreshold)
     {
         var errors = new Dictionary<string, string[]>();
         if (string.IsNullOrWhiteSpace(query)) errors["query"] = new[] { "Query cannot be empty." };
         else if (query!.Length > maxQueryLength) errors["query"] = new[] { $"Query too long (max {maxQueryLength})." };
         if (limit.HasValue && (limit.Value < 1 || limit.Value > maxLimit))
             errors["limit"] = new[] { $"Limit must be between 1 and {maxLimit}." };
+        if (scoreThreshold.HasValue && (double.IsNaN(scoreThreshold.Value) || scoreThreshold.Value < 0 || scoreThreshold.Value > 1))
+            errors["scoreThreshold"] = new[] { "Score threshold must be between 0 and 1." };
         return errors.Count > 0 ? Results.ValidationProblem(errors) : null;
     }
+
+    private static string SafeFileName(string? fileName)
+        => Path.GetFileName((fileName ?? "upload.pdf").Replace('\\', '/').Replace('/', '_'));
 
     private static IndexResponse ToIndexResponse(IndexOutcome o) => new(
         Message: "Document indexed successfully.",

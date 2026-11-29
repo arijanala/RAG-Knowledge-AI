@@ -35,7 +35,8 @@ if (-not $SkipDocker -and (Get-Command docker -ErrorAction SilentlyContinue)) {
     docker volume create qdrant_storage | Out-Null
     $existing = (docker ps -a --filter name=qdrant --format "{{.Names}}" 2>$null)
     if ($existing -match "qdrant") { docker start qdrant | Out-Null }
-    else { docker run -d --name qdrant -p 6333:6333 -p 6334:6334 -v qdrant_storage:/qdrant/storage qdrant/qdrant | Out-Null }
+    # Local development only: bind Qdrant to loopback so the vector store is not network-exposed.
+    else { docker run -d --name qdrant -p 127.0.0.1:6333:6333 -v qdrant_storage:/qdrant/storage qdrant/qdrant | Out-Null }
 }
 
 dotnet restore RAG.Knowledge.AI.slnx

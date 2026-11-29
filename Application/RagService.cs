@@ -48,7 +48,7 @@ public sealed class RagService : IRagService
     {
         var totalSw = Stopwatch.StartNew();
         int limit = Math.Clamp(request.Limit ?? _retrieval.DefaultLimit, 1, _retrieval.MaxLimit);
-        double scoreThreshold = request.ScoreThreshold ?? _retrieval.ScoreThreshold;
+        double scoreThreshold = SemanticSearchService.NormalizeScoreThreshold(request.ScoreThreshold ?? _retrieval.ScoreThreshold);
 
         // 1. Embed
         var embeddingSw = Stopwatch.StartNew();
@@ -82,15 +82,18 @@ public sealed class RagService : IRagService
                 Notice: "No chunks met the score threshold.");
         }
 
-        // 3. Build evidence with token budget.
-        var evidence = BuildEvidence(retrieved, _retrieval.MaxContextTokens);
+        // 3. Build evidence with token budget (reserve room for the system prompt and question).
+        var system = _prompt.SystemPrompt;
+        var reservedTokens = _tokens.CountTokens(system) + _tokens.CountTokens(request.Query) + 32;
+        var evidence = BuildEvidence(retrieved, _retrieval.MaxContextTokens, reservedTokens);
 
         // 4. Generate answer with LLM + fallbacks.
         var generationSw = Stopwatch.StartNew();
-        var system = _prompt.SystemPrompt;
-        var user = _prompt.BuildUserPrompt(request.Query, evidence);
+        var user = _prompt.BuildUserPrompt(request.Query, evidence.Blocks);
         var messages = new List<ChatMessage> { new("system", system), new("user", user) };
         var numPredict = _rag.NumPredict > 0 ? _rag.NumPredict : _openCode.NumPredict;
+        ChatOptions Options() => new(
+            NumPredict: numPredict, NumCtx: _openCode.NumCtx, Temperature: _openCode.Temperature);
 
         ChatResult? result = null;
         string? notice = null;
@@ -98,30 +101,46 @@ public sealed class RagService : IRagService
 
         try
         {
-            result = await _chat.ChatAsync(model, messages, new ChatOptions(
-                NumPredict: numPredict, NumCtx: _openCode.NumCtx, Temperature: _openCode.Temperature), think: _openCode.Think, cancellationToken);
-
-            // Retry once on EMPTY answer only (no num_predict doubling; CPU latency + cap matter). Not on truncation.`n            if (string.IsNullOrWhiteSpace(result.Answer))
-            {
-                var retry = await _chat.ChatAsync(model, messages, new ChatOptions(
-                    NumPredict: numPredict, NumCtx: _openCode.NumCtx, Temperature: _openCode.Temperature), think: _openCode.Think, cancellationToken);
-                if (!string.IsNullOrWhiteSpace(retry.Answer)) result = retry;
-            }
-
-            // Fallback model.
-            if (string.IsNullOrWhiteSpace(result.Answer) && !string.IsNullOrWhiteSpace(_openCode.FallbackModel))
-            {
-                _log.LogWarning("Primary model produced empty answer; trying fallback {Fallback}.", _openCode.FallbackModel);
-                result = await _chat.ChatAsync(_openCode.FallbackModel!, messages, new ChatOptions(
-                    NumPredict: numPredict, NumCtx: _openCode.NumCtx, Temperature: _openCode.Temperature), think: _openCode.Think, cancellationToken);
-                model = _openCode.FallbackModel!;
-            }
+            result = await _chat.ChatAsync(model, messages, Options(), think: _openCode.Think, cancellationToken);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             _log.LogError(ex, "LLM generation failed.");
-            result = null;
             notice = "Answer generation failed; no synthesized answer.";
+        }
+
+        // Retry once on EMPTY answer only. A failed retry must not discard a usable primary answer.
+        if (result is not null && string.IsNullOrWhiteSpace(result.Answer))
+        {
+            try
+            {
+                var retry = await _chat.ChatAsync(model, messages, Options(), think: _openCode.Think, cancellationToken);
+                if (!string.IsNullOrWhiteSpace(retry.Answer)) result = retry;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "Retry for {Model} failed; keeping the primary response.", model);
+                notice ??= "Retry failed; kept the primary response.";
+            }
+        }
+
+        if ((result is null || string.IsNullOrWhiteSpace(result.Answer)) &&
+            !string.IsNullOrWhiteSpace(_openCode.FallbackModel) && _openCode.FallbackModel != model)
+        {
+            _log.LogWarning("Primary model produced no answer; trying fallback {Fallback}.", _openCode.FallbackModel);
+            try
+            {
+                result = await _chat.ChatAsync(_openCode.FallbackModel!, messages, Options(), think: _openCode.Think, cancellationToken);
+                model = _openCode.FallbackModel!;
+                notice = null;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "Fallback model {Fallback} failed.", _openCode.FallbackModel);
+            }
         }
 
         generationSw.Stop();
@@ -129,25 +148,43 @@ public sealed class RagService : IRagService
 
         string answer;
         AnswerStatus status;
+        var citations = new List<CitationDto>();
 
-        if (result != null && !string.IsNullOrWhiteSpace(result.Answer))
+        if (result is not null && !string.IsNullOrWhiteSpace(result.Answer))
         {
-            var (cleaned, _) = CitationVerifier.Verify(result.Answer, retrieved.Count);
-            answer = string.IsNullOrWhiteSpace(cleaned) ? result.Answer.Trim() : cleaned;
-            status = AnswerStatus.Answered;
+            // Validate against the chunks actually sent to the model, not all retrieved hits.
+            var (cleaned, cited) = CitationVerifier.Verify(result.Answer, evidence.Included.Count);
+            if (string.IsNullOrWhiteSpace(cleaned))
+            {
+                answer = "The model produced no valid citations; answer withheld.";
+                status = AnswerStatus.RetrievalOnly;
+                notice ??= "All citations were invalid.";
+            }
+            else
+            {
+                answer = cleaned;
+                status = AnswerStatus.Answered;
+                citations = evidence.Included
+                    .Select((chunk, i) => (Chunk: chunk, Source: i + 1))
+                    .Where(x => cited.Contains(x.Source))
+                    .Select(x => new CitationDto(
+                        x.Chunk.DocumentId, x.Chunk.FileName, x.Chunk.PageNumber, x.Chunk.ChunkIndex,
+                        Math.Round(x.Chunk.Score, 6), null))
+                    .ToList();
+            }
         }
         else
         {
-            // Retrieval-only fallback: no synthesized answer.
             answer = "The model could not produce an answer.";
             status = AnswerStatus.RetrievalOnly;
             notice ??= "Answer generation failed; no synthesized answer.";
         }
 
-        int promptTokens = result?.PromptTokens ?? 0;
-        int generatedTokens = result?.GeneratedTokens ?? 0;
-        long evalNs = result?.EvalDurationNs ?? 0;
-        double tokPerSec = evalNs > 0 ? Math.Round(generatedTokens / (evalNs / 1_000_000_000.0), 2) : 0;
+        // The CLI does not report token usage; estimate from the actual prompt/answer.
+        int promptTokens = result?.PromptTokens > 0 ? result!.PromptTokens : _tokens.CountTokens(system + user);
+        int generatedTokens = result?.GeneratedTokens > 0 ? result!.GeneratedTokens : _tokens.CountTokens(result?.Answer ?? "");
+        double seconds = generationSw.Elapsed.TotalSeconds;
+        double tokPerSec = seconds > 0 ? Math.Round(generatedTokens / seconds, 2) : 0;
 
         return new AskResponse(
             Answer: answer,
@@ -161,24 +198,44 @@ public sealed class RagService : IRagService
                 promptTokens,
                 generatedTokens,
                 tokPerSec),
-            Notice: notice);
+            Notice: notice,
+            Citations: citations);
     }
 
-    private List<string> BuildEvidence(List<RetrievedChunk> retrieved, int maxContextTokens)
+    private (List<string> Blocks, List<RetrievedChunk> Included) BuildEvidence(
+        List<RetrievedChunk> retrieved, int maxContextTokens, int reservedTokens)
     {
         var blocks = new List<string>();
-        int budget = maxContextTokens > 0 ? maxContextTokens : int.MaxValue;
-        int used = 0;
+        var included = new List<RetrievedChunk>();
+        long budget = maxContextTokens > 0 ? Math.Max(1, (long)maxContextTokens - reservedTokens) : long.MaxValue;
+        long used = 0;
 
         for (int i = 0; i < retrieved.Count; i++)
         {
             var c = retrieved[i];
-            var block = $"[Source {i + 1}]\nFile: {c.FileName ?? "Unknown"}\nPage: {c.PageNumber?.ToString() ?? "Unknown"}\nChunk index: {c.ChunkIndex?.ToString() ?? "Unknown"}\nContent:\n{c.Text}";
-            int t = _tokens.CountTokens(block);
-            if (used + t > budget && blocks.Count > 0) break; // keep at least one
+            int allowance = (int)Math.Clamp(budget - used, 1, int.MaxValue);
+            var text = TruncateToTokens(c.Text!, allowance);
+            var block = $"[Source {i + 1}]\nFile: {c.FileName ?? "Unknown"}\nPage: {c.PageNumber?.ToString() ?? "Unknown"}\nChunk index: {c.ChunkIndex?.ToString() ?? "Unknown"}\nContent:\n{text}";
             blocks.Add(block);
-            used += t;
+            included.Add(c);
+            used += _tokens.CountTokens(block);
+            if (used >= budget) break;
         }
-        return blocks;
+
+        return (blocks, included);
+    }
+
+    private string TruncateToTokens(string text, int maxTokens)
+    {
+        if (_tokens.CountTokens(text) <= maxTokens) return text;
+
+        int lo = 0, hi = text.Length;
+        while (lo < hi)
+        {
+            int mid = lo + (hi - lo + 1) / 2;
+            if (_tokens.CountTokens(text[..mid]) <= maxTokens) lo = mid;
+            else hi = mid - 1;
+        }
+        return text[..lo] + "…";
     }
 }

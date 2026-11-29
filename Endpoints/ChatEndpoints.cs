@@ -1,5 +1,6 @@
 ﻿using RAG.Knowledge.AI.Application;
 using RAG.Knowledge.AI.Contracts;
+using RAG.Knowledge.AI.Infrastructure.OpenCode;
 using RAG.Knowledge.AI.Options;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
@@ -31,6 +32,11 @@ public static class ChatEndpoints
             {
                 return Results.Problem(title: "Answer generation failed", detail: "Model returned an empty answer.", statusCode: 502);
             }
+            catch (OpenCodeCliException ex)
+            {
+                // Status is inferred from sanitized CLI error patterns; raw stderr is never returned.
+                return Results.Problem(title: "OpenCode CLI error", statusCode: ex.Status);
+            }
             catch (HttpRequestException)
             {
                 return Results.Problem(title: "LLM connection error", statusCode: 503);
@@ -41,7 +47,7 @@ public static class ChatEndpoints
             }
             catch (Polly.ExecutionRejectedException)
             {
-                return Results.Problem(title: "LLM request timed out", statusCode: 504);
+                return Results.Problem(title: "LLM service unavailable", statusCode: 503);
             }
         })
         

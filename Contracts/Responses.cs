@@ -25,7 +25,8 @@ public sealed record AskResponse(
     AnswerStatus Status,
     string Model,
     PerformanceMeta? Performance = null,
-    string? Notice = null);
+    string? Notice = null,
+    List<CitationDto>? Citations = null);
 
 public enum AnswerStatus
 {

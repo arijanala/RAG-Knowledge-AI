@@ -47,6 +47,7 @@ public sealed class CachedEmbeddingGenerator : IEmbeddingGenerator
     private string Key(string text)
     {
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
-        return $"emb:{_opencode.Model}:{hash}";
+        // Vector size/implementation identity prevents stale vectors surviving an embedder change.
+        return $"emb:v2:{_inner.GetType().Name}:{_inner.VectorSize}:{_opencode.Model}:{hash}";
     }
 }
