@@ -174,14 +174,21 @@ static CliOptions ParseArgs(string[] args)
         {
             case "--cases": options.CasesPath = next; break;
             case "--base-url": options.BaseUrl = next; break;
-            case "-k": options.K = int.Parse(next, CultureInfo.InvariantCulture); break;
-            case "--timeout": options.TimeoutSeconds = int.Parse(next, CultureInfo.InvariantCulture); break;
+            case "-k": options.K = ParseIntegerOption(value, next); break;
+            case "--timeout": options.TimeoutSeconds = ParseIntegerOption(value, next); break;
             case "--label": options.Label = next; break;
             case "--out": options.OutputPath = next; break;
             default: throw new ArgumentException($"Unknown argument: {value}");
         }
     }
     return options;
+}
+
+static int ParseIntegerOption(string option, string value)
+{
+    if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+        return parsed;
+    throw new ArgumentException($"{option} must be a whole number; received '{value}'.");
 }
 
 static void PrintHelp() => Console.WriteLine(

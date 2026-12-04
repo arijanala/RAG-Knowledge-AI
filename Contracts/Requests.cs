@@ -17,4 +17,7 @@ public sealed record DocumentAskRequest(
     double? ScoreThreshold = null,
     string? DocumentId = null,
     string? TenantId = null,
-    string? FileName = null);
+    string? FileName = null,
+    List<ConversationTurn>? History = null);
+
+public sealed record ConversationTurn(string Question, string Answer);

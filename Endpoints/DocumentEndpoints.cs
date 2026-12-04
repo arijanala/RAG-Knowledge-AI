@@ -137,10 +137,13 @@ public static class DocumentEndpoints
             IRagService rag,
             IOptions<OpenCodeOptions> options,
             IOptions<RetrievalOptions> retrieval,
+            IOptions<RagOptions> ragOptions,
             CancellationToken cancellationToken) =>
         {
             var invalid = ValidateQuery(request.Query, options.Value.MaxQueryLength, request.Limit, retrieval.Value.MaxLimit, request.ScoreThreshold);
             if (invalid != null) return invalid;
+            var invalidHistory = ValidateConversationHistory(request.History, ragOptions.Value);
+            if (invalidHistory != null) return invalidHistory;
             var response = await rag.AskAsync(request, cancellationToken);
             return Results.Ok(response);
         });
@@ -214,6 +217,31 @@ public static class DocumentEndpoints
             errors["limit"] = new[] { $"Limit must be between 1 and {maxLimit}." };
         if (scoreThreshold.HasValue && (double.IsNaN(scoreThreshold.Value) || scoreThreshold.Value < 0 || scoreThreshold.Value > 1))
             errors["scoreThreshold"] = new[] { "Score threshold must be between 0 and 1." };
+        return errors.Count > 0 ? Results.ValidationProblem(errors) : null;
+    }
+
+    private static IResult? ValidateConversationHistory(List<ConversationTurn>? history, RagOptions options)
+    {
+        if (history is null || history.Count == 0) return null;
+
+        var errors = new Dictionary<string, string[]>();
+        if (history.Count > options.ConversationMaxTurns)
+            errors["history"] = [$"At most {options.ConversationMaxTurns} prior turns are allowed."];
+
+        long totalChars = 0;
+        foreach (var turn in history)
+        {
+            if (turn is null || string.IsNullOrWhiteSpace(turn.Question) || string.IsNullOrWhiteSpace(turn.Answer))
+            {
+                errors["history"] = ["Each prior turn must include a question and an answer."];
+                break;
+            }
+            totalChars += (long)turn.Question.Length + turn.Answer.Length;
+        }
+
+        if (totalChars > options.ConversationMaxChars)
+            errors["history"] = [$"Conversation history exceeds the {options.ConversationMaxChars}-character limit."];
+
         return errors.Count > 0 ? Results.ValidationProblem(errors) : null;
     }
 

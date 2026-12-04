@@ -43,7 +43,14 @@ public sealed class OcrFallbackTextExtractor : IPdfTextExtractor
             .ToArray();
         if (pagesToOcr.Length == 0) return extracted;
 
-        OcrGate.Wait();
+        using var ocrDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(_options.OcrTimeoutSeconds));
+        try { OcrGate.Wait(ocrDeadline.Token); }
+        catch (OperationCanceledException)
+        {
+            _log.LogWarning("OCR time budget expired while waiting for the local OCR slot; retaining text extracted directly from the PDF.");
+            return extracted;
+        }
+
         try
         {
             using var temp = new TemporaryDirectory();
@@ -57,7 +64,7 @@ public sealed class OcrFallbackTextExtractor : IPdfTextExtractor
                     var imagePrefix = Path.Combine(temp.Path, $"page-{pageNumber}");
                     RunProcess(RunProcessAsync(_options.PdfToPpmPath,
                         ["-f", pageNumber.ToString(), "-l", pageNumber.ToString(), "-singlefile", "-scale-to", _options.OcrMaxDimension.ToString(), "-png", pdfPath, imagePrefix],
-                        _options.OcrTimeoutSeconds, CancellationToken.None));
+                        ocrDeadline.Token));
 
                     var imagePath = imagePrefix + ".png";
                     if (!File.Exists(imagePath))
@@ -68,7 +75,7 @@ public sealed class OcrFallbackTextExtractor : IPdfTextExtractor
 
                     var ocr = RunProcess(RunProcessAsync(_options.TesseractPath,
                         [imagePath, "stdout", "-l", _options.OcrLanguage, "--psm", "3"],
-                        _options.OcrTimeoutSeconds, CancellationToken.None));
+                        ocrDeadline.Token));
                     var text = PdfSanitizer.Clean(ocr, _options.SanitizeUnicode, _options.RemovePageNumbers);
                     if (!string.IsNullOrWhiteSpace(text)) pages[pageNumber] = text;
                     File.Delete(imagePath);
@@ -76,6 +83,11 @@ public sealed class OcrFallbackTextExtractor : IPdfTextExtractor
                 catch (Win32Exception ex)
                 {
                     _log.LogError(ex, "Local OCR tool is unavailable; retaining text extracted directly from the PDF.");
+                    break;
+                }
+                catch (OperationCanceledException) when (ocrDeadline.IsCancellationRequested)
+                {
+                    _log.LogWarning("OCR time budget of {TimeoutSeconds} seconds expired; returning text extracted so far.", _options.OcrTimeoutSeconds);
                     break;
                 }
                 catch (Exception ex)
@@ -100,9 +112,9 @@ public sealed class OcrFallbackTextExtractor : IPdfTextExtractor
     private static async Task<string> RunProcessAsync(
         string executable,
         IReadOnlyList<string> arguments,
-        int timeoutSeconds,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var startInfo = new ProcessStartInfo
         {
             FileName = executable,
@@ -118,11 +130,9 @@ public sealed class OcrFallbackTextExtractor : IPdfTextExtractor
 
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
         try
         {
-            await process.WaitForExitAsync(timeout.Token);
+            await process.WaitForExitAsync(cancellationToken);
         }
         catch (OperationCanceledException)
         {
@@ -133,8 +143,7 @@ public sealed class OcrFallbackTextExtractor : IPdfTextExtractor
                 await Task.WhenAll(stdout, stderr);
             }
             catch { }
-            if (cancellationToken.IsCancellationRequested) throw;
-            throw new TimeoutException($"OCR tool '{executable}' exceeded {timeoutSeconds} seconds.");
+            throw;
         }
 
         var output = await stdout;

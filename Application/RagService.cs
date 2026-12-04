@@ -48,12 +48,16 @@ public sealed class RagService : IRagService
     public async Task<AskResponse> AskAsync(DocumentAskRequest request, CancellationToken cancellationToken)
     {
         var totalSw = Stopwatch.StartNew();
+        var history = PrepareHistory(request.History);
+        var retrievalQuery = history.Count == 0
+            ? request.Query
+            : $"{request.Query}\nRecent conversation for context:\n{history[^1].Question}\n{history[^1].Answer}";
         int limit = Math.Clamp(request.Limit ?? _retrieval.DefaultLimit, 1, _retrieval.MaxLimit);
         double scoreThreshold = SemanticSearchService.NormalizeScoreThreshold(request.ScoreThreshold ?? _retrieval.ScoreThreshold);
 
         // 1. Embed
         var embeddingSw = Stopwatch.StartNew();
-        var queryVector = await _embeddings.EmbedAsync(request.Query, cancellationToken);
+        var queryVector = await _embeddings.EmbedAsync(retrievalQuery, cancellationToken);
         embeddingSw.Stop();
 
         // 2. Retrieve
@@ -85,12 +89,14 @@ public sealed class RagService : IRagService
 
         // 3. Build evidence with token budget (reserve room for the system prompt and question).
         var system = _prompt.SystemPrompt;
-        var reservedTokens = _tokens.CountTokens(system) + _tokens.CountTokens(request.Query) + 32;
+        var historyTokens = history.Sum(turn => _tokens.CountTokens($"Prior question: {turn.Question}\nPrior answer: {turn.Answer}"))
+            + history.Count * 16;
+        var reservedTokens = _tokens.CountTokens(system) + _tokens.CountTokens(request.Query) + historyTokens + 32;
         var evidence = BuildEvidence(retrieved, _retrieval.MaxContextTokens, reservedTokens);
 
         // 4. Generate answer with LLM + fallbacks.
         var generationSw = Stopwatch.StartNew();
-        var user = _prompt.BuildUserPrompt(request.Query, evidence.Blocks);
+        var user = _prompt.BuildUserPrompt(request.Query, evidence.Blocks, history);
         var messages = new List<ChatMessage> { new("system", system), new("user", user) };
         var numPredict = _rag.NumPredict > 0 ? _rag.NumPredict : _openCode.NumPredict;
         ChatOptions Options() => new(
@@ -207,6 +213,28 @@ public sealed class RagService : IRagService
                 tokPerSec),
             Notice: notice,
             Citations: citations);
+    }
+
+    private List<ConversationTurn> PrepareHistory(List<ConversationTurn>? requested)
+    {
+        if (requested is null || _rag.ConversationMaxTurns == 0 || _rag.ConversationMaxTokens == 0)
+            return [];
+
+        var bounded = new List<ConversationTurn>();
+        var usedTokens = 0;
+        foreach (var turn in requested.TakeLast(_rag.ConversationMaxTurns).Reverse())
+        {
+            if (string.IsNullOrWhiteSpace(turn.Question) || string.IsNullOrWhiteSpace(turn.Answer))
+                continue;
+
+            var turnTokens = _tokens.CountTokens($"Prior question: {turn.Question}\nPrior answer: {turn.Answer}");
+            if (usedTokens + turnTokens > _rag.ConversationMaxTokens)
+                break;
+
+            bounded.Insert(0, turn);
+            usedTokens += turnTokens;
+        }
+        return bounded;
     }
 
     private (List<string> Blocks, List<RetrievedChunk> Included) BuildEvidence(

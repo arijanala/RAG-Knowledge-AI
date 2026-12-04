@@ -215,7 +215,7 @@ The current `Program.cs` configures the services directly:
 | Chunk size | `384` tokens (approximately) |
 | Chunk overlap | `64` tokens (approximately) |
 
-Scanned-PDF OCR is optional and disabled by default. Set `Pdf:OcrFallback` to `true` to OCR pages with no extractable text. Docker includes Poppler and English Tesseract data. For local runs, install `pdftoppm` and `tesseract` with the configured language data, or set `Pdf:PdfToPpmPath` and `Pdf:TesseractPath` to their executable paths. `Pdf:OcrMaxDimension`, `Pdf:OcrLanguage`, and `Pdf:OcrTimeoutSeconds` control rasterization and OCR.
+Scanned-PDF OCR is optional and disabled by default. Set `Pdf:OcrFallback` to `true` to OCR pages with no extractable text. Docker includes Poppler and English Tesseract data. For local runs, install `pdftoppm` and `tesseract` with the configured language data, or set `Pdf:PdfToPpmPath` and `Pdf:TesseractPath` to their executable paths. `Pdf:OcrMaxDimension` and `Pdf:OcrLanguage` control rasterization and OCR; `Pdf:OcrTimeoutSeconds` is the total per-document OCR budget, including time waiting for the OCR slot.
 
 Both HTTP clients have explicit timeouts: five minutes for OpenCode CLI and two minutes for Qdrant.
 
@@ -364,11 +364,27 @@ Invoke-RestMethod `
 
 The RAG endpoint:
 
-1. Embeds the question.
-2. Retrieves the most relevant chunks from Qdrant.
+1. Embeds the current question, using the most recent prior exchange as retrieval context when supplied.
+2. Retrieves fresh, relevant chunks from Qdrant for this turn.
 3. Builds a context containing the retrieved passages and source metadata.
 4. Sends the question and context to `opencode/big-pickle` through `opencode.exe run --format json`.
 5. Returns the generated answer, retrieved sources (with deep links), and performance measurements.
+
+The Ask page supports follow-up questions within the current page session. It sends at most the last three question/answer turns; the API enforces the same turn limit, a 6,000-character history limit, and a 512-token history budget. Conversation history helps resolve references but is not evidence: every turn performs retrieval again and citations must refer to that turn's retrieved passages. Use **New conversation** to clear the page history. Refreshing the page also starts a new conversation.
+
+For API callers, include optional `history` entries in `POST /api/v1/documents/ask`:
+
+```json
+{
+  "query": "What about its limitations?",
+  "history": [
+    {
+      "question": "What does the report say about the system?",
+      "answer": "It describes the indexing and retrieval workflow."
+    }
+  ]
+}
+```
 
 The current RAG generation configuration uses OpenCode CLI, enables thinking (`OpenCode:Think=true`), applies no token generation limit, and sets `OpenCode:Temperature=0.1` (not applied to `opencode.exe`). `OpenCodeChatClient.ChatResult` exposes `DoneReason`/`Truncated`, currently `stop`/`false`; `/documents/ask` `AskResponse` does not include `doneReason`/`truncated`.
 

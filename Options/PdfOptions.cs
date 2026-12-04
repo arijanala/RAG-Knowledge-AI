@@ -15,8 +15,9 @@ public sealed class PdfOptions
     public bool OcrFallback { get; set; }
     [Range(600, 5000)]
     public int OcrMaxDimension { get; set; } = 2400;
+    /// <summary>Total OCR time budget per document, including time waiting for the OCR worker.</summary>
     [Range(1, 600)]
-    public int OcrTimeoutSeconds { get; set; } = 45;
+    public int OcrTimeoutSeconds { get; set; } = 180;
     [RegularExpression(@"^[A-Za-z0-9_+-]+$")]
     public string OcrLanguage { get; set; } = "eng";
     [Required]

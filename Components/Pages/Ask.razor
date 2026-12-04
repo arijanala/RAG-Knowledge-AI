@@ -17,6 +17,10 @@
         </label>
         <input type="text" @bind="_documentId" placeholder="Optional documentId filter" disabled="@_busy" class="grow" />
         <button class="btn" @onclick="OnAsk" disabled="@(_busy || string.IsNullOrWhiteSpace(_query))">Ask</button>
+        @if (_conversation.Count > 0 || _response is not null)
+        {
+            <button class="btn secondary" @onclick="NewConversation" disabled="@_busy">New conversation</button>
+        }
     </div>
 </div>
 
@@ -28,6 +32,8 @@
 @if (_response is not null)
 {
     <section class="answer">
+        <p><strong>You</strong></p>
+        <div class="prose">@_responseQuestion</div>
         <div class="row"><h3>Answer</h3><span class="badge @StatusClass(_response.Status)">@_response.Status</span></div>
         <CitationText Text="@_response.Answer" Citations="@_response.Citations" />
         @if (_response.Notice is not null) { <div class="alert info">@_response.Notice</div> }
@@ -69,6 +75,16 @@
         }
     </section>
 }
+@foreach (var turn in _conversation.AsEnumerable().Reverse())
+{
+    <section class="answer conversation-turn">
+        <p><strong>You</strong></p>
+        <div class="prose">@turn.Question</div>
+        <div class="row"><h3>Answer</h3><span class="badge @StatusClass(turn.Response.Status)">@turn.Response.Status</span></div>
+        <CitationText Text="@turn.Response.Answer" Citations="@turn.Response.Citations" />
+        @if (turn.Response.Notice is not null) { <div class="alert info">@turn.Response.Notice</div> }
+    </section>
+}
 
 @code {
     private string _query = "What cloud experience does the candidate have?";
@@ -78,20 +94,56 @@
     private bool _busy;
     private string? _error;
     private AskResponse? _response;
+    private string? _responseQuestion;
+    private readonly List<AskExchange> _conversation = [];
+    private const int MaxConversationTurns = 3;
 
     private async Task OnAsk()
     {
-        _busy = true; _error = null; _response = null;
+        _busy = true; _error = null;
         try
         {
-            _response = await Api.AskAsync(new DocumentAskRequest(
+            var currentQuery = _query;
+            var history = _conversation
+                .Select(turn => new ConversationTurn(turn.Question, turn.Response.Answer))
+                .ToList();
+            if (_response is not null && _responseQuestion is not null)
+                history.Add(new ConversationTurn(_responseQuestion, _response.Answer));
+
+            var response = await Api.AskAsync(new DocumentAskRequest(
                 _query, _limit, _scoreThreshold > 0 ? _scoreThreshold : null,
-                string.IsNullOrWhiteSpace(_documentId) ? null : _documentId));
-            if (_response is null) _error = "Ask request failed.";
+                string.IsNullOrWhiteSpace(_documentId) ? null : _documentId,
+                History: history.TakeLast(MaxConversationTurns).ToList()));
+            if (response is null)
+            {
+                _error = "Ask request failed.";
+            }
+            else
+            {
+                if (_response is not null && _responseQuestion is not null)
+                {
+                    _conversation.Add(new AskExchange(_responseQuestion, _response));
+                    if (_conversation.Count > MaxConversationTurns)
+                        _conversation.RemoveAt(0);
+                }
+                _response = response;
+                _responseQuestion = currentQuery;
+            }
         }
         catch (Exception ex) { _error = ex.Message; }
         finally { _busy = false; }
     }
+
+    private void NewConversation()
+    {
+        _conversation.Clear();
+        _response = null;
+        _responseQuestion = null;
+        _error = null;
+        _query = "";
+    }
+
+    private sealed record AskExchange(string Question, AskResponse Response);
 
     private static string StatusClass(AnswerStatus s) => s switch
     {
