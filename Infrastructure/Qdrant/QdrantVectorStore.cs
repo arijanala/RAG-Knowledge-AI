@@ -1,6 +1,7 @@
 ﻿using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using RAG.Knowledge.AI.Domain;
 using RAG.Knowledge.AI.Options;
 using Microsoft.Extensions.Options;
@@ -13,14 +14,16 @@ public sealed class QdrantVectorStore : IVectorStore
 
     private readonly HttpClient _http;
     private readonly QdrantOptions _options;
+    private readonly RetrievalOptions _retrieval;
     private readonly ILogger<QdrantVectorStore> _log;
     private readonly SemaphoreSlim _ensureLock = new(1, 1);
     private volatile bool _collectionReady;
 
-    public QdrantVectorStore(HttpClient http, IOptions<QdrantOptions> options, ILogger<QdrantVectorStore> log)
+    public QdrantVectorStore(HttpClient http, IOptions<QdrantOptions> options, IOptions<RetrievalOptions> retrieval, ILogger<QdrantVectorStore> log)
     {
         _http = http;
         _options = options.Value;
+        _retrieval = retrieval.Value;
         _log = log;
     }
 
@@ -82,16 +85,29 @@ public sealed class QdrantVectorStore : IVectorStore
 
     private async Task EnsurePayloadIndexesAsync(CancellationToken cancellationToken)
     {
-        if (!_options.CreatePayloadIndexes) return;
+        var fields = _options.CreatePayloadIndexes
+            ? _options.PayloadIndexes.ToHashSet(StringComparer.Ordinal)
+            : new HashSet<string>(StringComparer.Ordinal);
+        if (_retrieval.Hybrid) fields.Add("text");
 
-        foreach (var field in _options.PayloadIndexes)
+        foreach (var field in fields)
         {
             var schema = field switch
             {
                 "pageNumber" or "chunkIndex" or "documentVersion" => "integer",
+                "text" => "text",
                 _ => "keyword"
             };
             var body = new JsonObject { ["field_name"] = field, ["field_schema"] = schema };
+            if (field == "text")
+                body["field_schema"] = new JsonObject
+                {
+                    ["type"] = "text",
+                    ["tokenizer"] = "word",
+                    ["lowercase"] = true,
+                    ["min_token_len"] = 2,
+                    ["max_token_len"] = 64
+                };
             var resp = await _http.PutAsJsonAsync($"/collections/{Collection}/index", body, Json, cancellationToken);
             // Tolerate "already exists"; anything else degrades filtered queries and must be visible.
             if (!resp.IsSuccessStatusCode && resp.StatusCode != HttpStatusCode.Conflict)
@@ -143,10 +159,21 @@ public sealed class QdrantVectorStore : IVectorStore
     {
         await EnsureCollectionAsync(cancellationToken);
 
+        var vectorHits = await SearchVectorAsync(query, query.Hybrid ? Math.Min(100, query.Limit * 5) : query.Limit, cancellationToken);
+        if (!query.Hybrid || string.IsNullOrWhiteSpace(query.HybridQueryText))
+            return vectorHits.Take(query.Limit).ToList();
+
+        var textHits = await SearchTextAsync(query, cancellationToken);
+        return FuseRanks(vectorHits, textHits, query.Limit);
+    }
+
+    private async Task<List<RetrievedChunk>> SearchVectorAsync(VectorQuery query, int limit, CancellationToken cancellationToken)
+    {
+
         var body = new JsonObject
         {
             ["query"] = JsonSerializer.SerializeToNode(query.Vector, Json),
-            ["limit"] = query.Limit,
+            ["limit"] = limit,
             ["with_payload"] = query.WithPayload,
             ["with_vector"] = query.WithVector
         };
@@ -180,6 +207,106 @@ public sealed class QdrantVectorStore : IVectorStore
                 TenantId: Str(payload, "tenantId")));
         }
         return list;
+    }
+
+    private async Task<List<RetrievedChunk>> SearchTextAsync(VectorQuery query, CancellationToken cancellationToken)
+    {
+        const int pageSize = 256;
+        const int maxCandidates = 5000;
+        var filter = BuildFilter(query.DocumentId, query.TenantId, query.FileName) ?? new JsonObject();
+        var must = filter["must"] as JsonArray ?? new JsonArray();
+        if (filter["must"] is not JsonArray)
+            filter["must"] = must;
+        must.Add(new JsonObject
+        {
+            ["key"] = "text",
+            ["match"] = new JsonObject { ["text"] = query.HybridQueryText }
+        });
+
+        var hits = new List<RetrievedChunk>();
+        JsonNode? offset = null;
+        while (hits.Count < maxCandidates)
+        {
+            var body = new JsonObject
+            {
+                ["limit"] = pageSize,
+                ["with_payload"] = true,
+                ["with_vector"] = false,
+                ["filter"] = filter.DeepClone()
+            };
+            if (offset is not null) body["offset"] = offset.DeepClone();
+
+            var response = await _http.PostAsJsonAsync($"/collections/{Collection}/points/scroll", body, Json, cancellationToken);
+            response.EnsureSuccessStatusCode();
+            var json = await response.Content.ReadFromJsonAsync<JsonNode>(Json, cancellationToken);
+            var result = json?["result"];
+            var points = result?["points"]?.AsArray() ?? new JsonArray();
+            foreach (var point in points)
+            {
+                var hit = ParsePoint(point, score: 0);
+                if (hit is not null) hits.Add(hit);
+            }
+            offset = result?["next_page_offset"]?.DeepClone();
+            if (points.Count < pageSize || offset is null || offset.GetValueKind() == JsonValueKind.Null) break;
+        }
+
+        var terms = Regex.Matches(query.HybridQueryText!, @"[\p{L}\p{N}]{2,}")
+            .Select(m => m.Value.ToLowerInvariant()).Distinct().ToArray();
+        return hits
+            .Select(h => (Hit: h, Score: terms.Sum(term => CountOccurrences(h.Text ?? "", term))))
+            .Where(x => x.Score > 0)
+            .OrderByDescending(x => x.Score)
+            .Select(x => x.Hit)
+            .ToList();
+    }
+
+    private static List<RetrievedChunk> FuseRanks(List<RetrievedChunk> vectorHits, List<RetrievedChunk> textHits, int limit)
+    {
+        const double rankConstant = 60;
+        var fused = new Dictionary<string, (RetrievedChunk Hit, double Score)>();
+        void AddRanked(IEnumerable<RetrievedChunk> hits)
+        {
+            var rank = 0;
+            foreach (var hit in hits)
+            {
+                rank++;
+                var id = hit.Id ?? $"{hit.DocumentId}:{hit.ChunkIndex}";
+                var contribution = 1.0 / (rankConstant + rank);
+                if (fused.TryGetValue(id, out var current))
+                    fused[id] = (current.Hit, current.Score + contribution);
+                else fused[id] = (hit, contribution);
+            }
+        }
+        AddRanked(vectorHits);
+        AddRanked(textHits);
+        return fused.Values.OrderByDescending(x => x.Score).Take(limit)
+            .Select(x => x.Hit with { Score = Math.Round(x.Score, 6) }).ToList();
+    }
+
+    private static int CountOccurrences(string text, string term)
+    {
+        int count = 0, index = 0;
+        while ((index = text.IndexOf(term, index, StringComparison.OrdinalIgnoreCase)) >= 0)
+        {
+            count++;
+            index += term.Length;
+        }
+        return count;
+    }
+
+    private static RetrievedChunk? ParsePoint(JsonNode? point, double score)
+    {
+        if (point is null) return null;
+        var payload = point["payload"];
+        return new RetrievedChunk(
+            Id: point["id"]?.ToString(),
+            Score: score,
+            DocumentId: Str(payload, "documentId"),
+            FileName: Str(payload, "fileName"),
+            ChunkIndex: Int(payload, "chunkIndex"),
+            PageNumber: Int(payload, "pageNumber"),
+            Text: Str(payload, "text"),
+            TenantId: Str(payload, "tenantId"));
     }
 
     public async Task<long> DeleteDocumentAsync(string documentId, string? tenantId, CancellationToken cancellationToken)

@@ -12,7 +12,7 @@ public sealed class RetrievalOptions : IValidatableObject
     public int MaxLimit { get; set; } = 20;
     [Range(0, 1)]
     public double ScoreThreshold { get; set; }
-    public bool Hybrid { get; set; }                 // not implemented by QdrantVectorStore; see README
+    public bool Hybrid { get; set; }
     public bool Rerank { get; set; }                 // not implemented
     [Range(1, 1_000_000)]
     public int MaxContextTokens { get; set; } = 4096;

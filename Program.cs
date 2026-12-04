@@ -98,6 +98,7 @@ builder.Services.AddSingleton<IEmbeddingGenerator>(sp =>
 builder.Services.AddSingleton<QdrantVectorStore>(sp => new QdrantVectorStore(
     sp.GetRequiredService<IHttpClientFactory>().CreateClient("Qdrant"),
     sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<QdrantOptions>>(),
+    sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<RetrievalOptions>>(),
     sp.GetRequiredService<ILogger<QdrantVectorStore>>()));
 builder.Services.AddSingleton<IVectorStore>(sp => sp.GetRequiredService<QdrantVectorStore>());
 

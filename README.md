@@ -49,7 +49,8 @@ Sections 2–11 below are the original Windows/local-development setup (SDK + lo
 | Secrets | **None** | Move CLI credentials and Qdrant keys to a secret manager. |
 | Durable indexing queue | **In-process** | Move job state off-process for multi-instance deployments. |
 | Embedding operations | **Local ONNX, in-process** | Move inference behind a service or queue if API replicas must scale independently. |
-| Hybrid/rerank options | **Accepted but ignored** | Either implement in `QdrantVectorStore` or remove the settings. |
+| Hybrid retrieval | **Implemented, opt-in** | Enable `Retrieval:Hybrid`; Qdrant full-text results and vector results are combined with reciprocal-rank fusion. |
+| Reranking | **Not implemented** | `Retrieval:Rerank` remains reserved and has no effect. |
 
 Hardening already applied in this revision:
 
@@ -305,7 +306,7 @@ Invoke-RestMethod `
     -Body $body
 ```
 
-The search endpoint embeds the question with the same embedding model and uses cosine similarity to retrieve relevant Qdrant points.
+The search endpoint embeds the question with the same embedding model and uses cosine similarity to retrieve relevant Qdrant points. Set `Retrieval:Hybrid` to also search the indexed chunk text and fuse keyword and vector rankings. Hybrid mode creates a Qdrant full-text payload index on `text` (including for existing collections); its returned scores are fusion scores, not cosine similarity. Keyword matches are bounded to 5,000 candidates per request.
 
 Use this endpoint to inspect retrieval quality independently of answer generation.
 
@@ -442,7 +443,7 @@ This is still a local development setup, not a production deployment guide. Serv
 
 ### Current limitations
 
-- **Embeddings:** `BgeOnnxEmbeddingGenerator` runs `BAAI/bge-small-en-v1.5` int8 ONNX in-process: BERT WordPiece tokenizer, 512-token cap, `[CLS]` pooling, L2 normalization, 384 dimensions, stored in `knowledge_chunks_bge_small_en_v1_5`. Changing the embedder or vector size requires reindexing into a new collection. `Retrieval:Hybrid` and `Retrieval:Rerank` are accepted but not applied.
+- **Embeddings:** `BgeOnnxEmbeddingGenerator` runs `BAAI/bge-small-en-v1.5` int8 ONNX in-process: BERT WordPiece tokenizer, 512-token cap, `[CLS]` pooling, L2 normalization, 384 dimensions, stored in `knowledge_chunks_bge_small_en_v1_5`. Changing the embedder or vector size requires reindexing into a new collection. `Retrieval:Hybrid` is opt-in and combines Qdrant full-text and vector rankings; `Retrieval:Rerank` remains unimplemented.
 - **Generation:** answers come from `opencode/big-pickle` through OpenCode CLI v2. `/ask` honors `OpenCode:Think`; `/chat` always runs without thinking. `NumPredict`/`NumCtx`/`Temperature` are API-compatibility fields not applied by the CLI, and there is no enforced output-token cap. Token counts are estimates when the CLI reports none; provider rate/context limits still apply. Timeouts, concurrency gating, fallback model, and output kill are enforced.
 - **Prompting and input bounds:** evidence is escaped and delimited with data-only rules applied last; `Rag:MaxContextTokens` is reserved before packing evidence. Query length, score threshold, upload size/pages/chunks, async queue, rate limiting, and CORS are bounded.
 - **Reindexing:** `DocumentId` is stable from tenant + filename; `Reindex=true` predeletes and rolls back on failure. Point IDs are `{documentId}:{chunkIndex}`, so tenant changes require a reindex. Atomicity is "atomic-ish", not transactional. `tenantId` is client-supplied and the UI passes `null`. Source PDF blobs are replaced atomically and removed on delete.
@@ -453,7 +454,7 @@ This is still a local development setup, not a production deployment guide. Serv
 ### Next engineering tasks
 
 1. Add authentication/tenant enforcement derived from an authenticated principal, plus secrets management and a TLS reverse proxy.
-2. Add retrieval eval tooling before changing embeddings, chunking, or adding hybrid/rerank.
+2. Add retrieval eval tooling before changing embeddings, chunking, or adding reranking.
 3. Replace the in-process indexing queue with a durable queue for multi-replica deployments.
 4. Add server-side multi-file `/documents/index` and `/documents/preview`.
 5. Add OCR fallback and PDF normalization improvements.

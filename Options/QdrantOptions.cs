@@ -20,6 +20,6 @@ public sealed class QdrantOptions
     public bool WaitForResult { get; set; } = true;
     public string[] PayloadIndexes { get; set; } =
     {
-        "documentId", "tenantId", "fileName", "pageNumber", "chunkIndex", "documentHash", "documentVersion"
+        "documentId", "tenantId", "fileName", "pageNumber", "chunkIndex", "documentHash", "documentVersion", "text"
     };
 }
