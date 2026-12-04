@@ -79,7 +79,8 @@ public sealed record IndexingJobResponse(
     int TotalChunks,
     string? Error,
     DateTimeOffset CreatedAt,
-    DateTimeOffset? CompletedAt);
+    DateTimeOffset? CompletedAt,
+    string Stage);
 
 public sealed record DeleteDocumentResponse(string DocumentId, long DeletedPoints, string Message);
 

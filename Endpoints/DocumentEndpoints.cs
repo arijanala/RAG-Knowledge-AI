@@ -20,8 +20,8 @@ public static class DocumentEndpoints
         // ---------------- Preview ----------------
         docs.MapPost("/preview", (
             IFormFile file,
-            IPdfValidator validator,
-            IPdfTextExtractor extractor,
+            IDocumentFileValidator validator,
+            IDocumentTextExtractor extractor,
             RAG.Knowledge.AI.Infrastructure.Chunking.ITextChunker chunker,
             IOptions<ChunkingOptions> chunkingOptions,
             CancellationToken cancellationToken) =>
@@ -32,7 +32,7 @@ public static class DocumentEndpoints
             try
             {
                 using var stream = file.OpenReadStream();
-                var content = extractor.Extract(stream);
+                var content = extractor.Extract(stream, file.FileName);
                 var docChunks = chunker.ChunkDocument(content.Pages, chunkingOptions.Value);
                 var totalChunkCount = docChunks.Count;
                 var chunks = new List<DocumentChunkDto>();
@@ -46,20 +46,20 @@ public static class DocumentEndpoints
 
                 return Results.Ok(new PreviewResponse(
                     FileName: SafeFileName(file.FileName),
-                    PageCount: content.PageCount,
+                    PageCount: Path.GetExtension(file.FileName).Equals(".pdf", StringComparison.OrdinalIgnoreCase) ? content.PageCount : 0,
                     TotalCharacters: content.TotalCharacters,
                     ChunkCount: totalChunkCount,
                     Chunks: chunks));
             }
-            catch (InvalidDataException) { return Results.UnprocessableEntity(new { error = "Could not process the PDF.", code = "INVALID_PDF" }); }
-            catch (Exception) { return Results.UnprocessableEntity(new { error = "Could not process the PDF.", code = "PDF_PROCESSING_FAILED" }); }
+            catch (InvalidDataException ex) { return Results.UnprocessableEntity(new { error = ex.Message, code = "DOCUMENT_EXTRACTION_FAILED" }); }
+            catch (Exception) { return Results.UnprocessableEntity(new { error = "Could not extract text from the document.", code = "DOCUMENT_PROCESSING_FAILED" }); }
         })
         .DisableAntiforgery();
 
         // ---------------- Index (sync) ----------------
         docs.MapPost("/index", async (
             IFormFile file,
-            IPdfValidator validator,
+            IDocumentFileValidator validator,
             IDocumentIngestionService ingestion,
             CancellationToken cancellationToken) =>
         {
@@ -67,23 +67,27 @@ public static class DocumentEndpoints
             if (!validation.IsValid) return Results.ValidationProblem(new Dictionary<string, string[]> { ["file"] = new[] { validation.Error! } });
 
             using var stream = file.OpenReadStream();
-            var result = await ingestion.IndexPdfAsync(new IndexPdfRequest(
-                PdfStream: stream,
+            var result = await ingestion.IndexDocumentAsync(new IndexDocumentRequest(
+                DocumentStream: stream,
                 FileName: SafeFileName(file.FileName),
                 ContentType: file.ContentType), cancellationToken);
 
-            return result.IsSuccess
-                ? Results.Ok(ToIndexResponse(result.Value!))
-                : result.Kind == RAG.Knowledge.AI.Common.ResultErrorKind.Validation
-                    ? Results.UnprocessableEntity(new { error = "The document could not be indexed.", code = "INVALID_PDF" })
-                    : Results.Problem(title: "Document indexing failed", statusCode: 500);
+            if (result.IsSuccess) return Results.Ok(ToIndexResponse(result.Value!));
+            if (result.Kind == RAG.Knowledge.AI.Common.ResultErrorKind.Conflict)
+            {
+                var existingId = result.Error!.Split(':', 2).Last();
+                return Results.Conflict(new { error = "This file's contents are already indexed.", code = "DOCUMENT_DUPLICATE", documentId = existingId });
+            }
+            return result.Kind == RAG.Knowledge.AI.Common.ResultErrorKind.Validation
+                ? Results.UnprocessableEntity(new { error = result.Error, code = "DOCUMENT_INDEXING_INVALID" })
+                : Results.Problem(title: "Document indexing failed", detail: IndexingFailureMessage(result.Error), statusCode: 500);
         })
         .DisableAntiforgery();
 
         // ---------------- Index (async, 202) ----------------
         docs.MapPost("/index/async", async (
             IFormFile file,
-            IPdfValidator validator,
+            IDocumentFileValidator validator,
             IIndexingJobQueue queue,
             CancellationToken cancellationToken) =>
         {
@@ -99,7 +103,7 @@ public static class DocumentEndpoints
             }
 
             var jobId = Guid.NewGuid().ToString("N");
-            var accepted = queue.TryEnqueue(new IndexingJobRequest(jobId, bytes, SafeFileName(file.FileName), null, null));
+            var accepted = queue.TryEnqueue(new IndexingJobRequest(jobId, bytes, SafeFileName(file.FileName), null, null, file.ContentType));
             if (!accepted)
                 return Results.Problem(title: "Indexing queue is full", statusCode: StatusCodes.Status503ServiceUnavailable);
 
@@ -114,7 +118,7 @@ public static class DocumentEndpoints
             if (job == null) return Results.NotFound();
             return Results.Ok(new IndexingJobResponse(
                 job.JobId, job.DocumentId, job.FileName, job.Status.ToString(),
-                job.IndexedChunks, job.TotalChunks, job.Error, job.CreatedAt, job.CompletedAt));
+                job.IndexedChunks, job.TotalChunks, job.Error, job.CreatedAt, job.CompletedAt, job.Stage));
         });
 
         // ---------------- Search ----------------
@@ -165,14 +169,14 @@ public static class DocumentEndpoints
                 var known = await store.GetDocumentAsync(documentId, null, cancellationToken);
                 return Results.NotFound(new
                 {
-                    error = known is null ? "Unknown document." : "Source PDF was not retained; re-index the document to enable source links.",
+                    error = known is null ? "Unknown document." : "Source file was not retained; re-index the document to enable source links.",
                     code = known is null ? "DOCUMENT_NOT_FOUND" : "SOURCE_NOT_STORED"
                 });
             }
 
-            // Serve inline so citation links open in the browser's native PDF viewer.
-            httpContext.Response.Headers.ContentDisposition =
-                $"inline; filename=\"{SafeFileName(stored.FileName)}\"";
+            // PDFs open in the native viewer; other original formats download safely.
+            var disposition = Path.GetExtension(stored.FileName).Equals(".pdf", StringComparison.OrdinalIgnoreCase) ? "inline" : "attachment";
+            httpContext.Response.Headers.ContentDisposition = $"{disposition}; filename=\"{SafeFileName(stored.FileName)}\"";
             return Results.File(
                 stored.Bytes,
                 stored.ContentType,
@@ -253,6 +257,15 @@ public static class DocumentEndpoints
         name = name.Trim().TrimStart('.', '_');
         return string.IsNullOrWhiteSpace(name) ? "upload.pdf" : name;
     }
+
+    private static string IndexingFailureMessage(string? error) => error switch
+    {
+        "INDEXING_FAILED:embedding and vector storage" => "Text was extracted, but local embedding or Qdrant indexing failed. Check that Qdrant is running and retry.",
+        "INDEXING_FAILED:source file storage" => "Vectors were created, but the original file could not be saved. Check local document storage permissions and retry.",
+        "INDEXING_FAILED:chunking" => "Text was extracted, but it could not be split into searchable chunks.",
+        "INDEXING_FAILED:text extraction" => "The file could not be converted to readable text. Check that it is a valid, unprotected document.",
+        _ => "Document indexing failed. Check the API logs for details and retry."
+    };
 
     private static IndexResponse ToIndexResponse(IndexOutcome o) => new(
         Message: "Document indexed successfully.",

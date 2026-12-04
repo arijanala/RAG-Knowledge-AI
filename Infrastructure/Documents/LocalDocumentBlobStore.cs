@@ -8,7 +8,7 @@ using RAG.Knowledge.AI.Options;
 namespace RAG.Knowledge.AI.Infrastructure.Documents;
 
 /// <summary>
-/// Stores source PDFs on the local filesystem. Keys are derived from a hash of
+/// Stores original documents on the local filesystem. Keys are derived from a hash of
 /// (tenantId, documentId), never from client-supplied filenames, so path traversal
 /// is impossible. Swap this for object storage by implementing IDocumentBlobStore.
 /// </summary>
@@ -45,7 +45,7 @@ public sealed class LocalDocumentBlobStore : IDocumentBlobStore
         await gate.WaitAsync(cancellationToken);
         try
         {
-            var pdfPath = Path.Combine(_root, key + ".pdf");
+            var pdfPath = Path.Combine(_root, key + ".blob");
             var metaPath = Path.Combine(_root, key + ".json");
 
             // Write to a sibling temp file first, then atomically replace. A reader can
@@ -63,7 +63,7 @@ public sealed class LocalDocumentBlobStore : IDocumentBlobStore
                 var meta = new BlobMetadata(
                     DocumentId: documentId,
                     FileName: SafeFileName(fileName),
-                    ContentType: string.IsNullOrWhiteSpace(contentType) ? "application/pdf" : contentType,
+                    ContentType: string.IsNullOrWhiteSpace(contentType) ? GuessContentType(fileName) : contentType,
                     DocumentVersion: documentVersion,
                     StoredAt: DateTimeOffset.UtcNow);
                 await using (var ms = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(meta, JsonOptions)))
@@ -94,7 +94,8 @@ public sealed class LocalDocumentBlobStore : IDocumentBlobStore
         await gate.WaitAsync(cancellationToken);
         try
         {
-            var pdfPath = Path.Combine(_root, key + ".pdf");
+            var pdfPath = Path.Combine(_root, key + ".blob");
+            if (!File.Exists(pdfPath)) pdfPath = Path.Combine(_root, key + ".pdf"); // legacy stored PDFs
             if (!File.Exists(pdfPath)) return null;
 
             var metaPath = Path.Combine(_root, key + ".json");
@@ -115,7 +116,7 @@ public sealed class LocalDocumentBlobStore : IDocumentBlobStore
             return new StoredDocument(
                 DocumentId: documentId,
                 FileName: meta?.FileName ?? "document.pdf",
-                ContentType: meta?.ContentType ?? "application/pdf",
+                ContentType: meta?.ContentType ?? "application/octet-stream",
                 Bytes: await File.ReadAllBytesAsync(pdfPath, cancellationToken),
                 DocumentVersion: meta?.DocumentVersion ?? 1,
                 StoredAt: meta?.StoredAt ?? DateTimeOffset.MinValue);
@@ -133,6 +134,7 @@ public sealed class LocalDocumentBlobStore : IDocumentBlobStore
         try
         {
             var removed = false;
+            removed |= TryDelete(Path.Combine(_root, key + ".blob"));
             removed |= TryDelete(Path.Combine(_root, key + ".pdf"));
             removed |= TryDelete(Path.Combine(_root, key + ".json"));
             return removed;
@@ -151,7 +153,7 @@ public sealed class LocalDocumentBlobStore : IDocumentBlobStore
             Encoding.UTF8.GetBytes($"{tenantId ?? string.Empty}\u001f{documentId}"))).ToLowerInvariant();
 
         // Defensive: the key is a hex hash, but verify confinement anyway.
-        var full = Path.GetFullPath(Path.Combine(_root, key + ".pdf"));
+        var full = Path.GetFullPath(Path.Combine(_root, key + ".blob"));
         if (!full.StartsWith(_root + Path.DirectorySeparatorChar, StringComparison.Ordinal))
             throw new InvalidOperationException("Resolved blob path escaped the configured root.");
 
@@ -169,6 +171,15 @@ public sealed class LocalDocumentBlobStore : IDocumentBlobStore
         name = name.Trim().TrimStart('.', '_');
         return string.IsNullOrWhiteSpace(name) ? "document.pdf" : name;
     }
+
+    private static string GuessContentType(string fileName) => Path.GetExtension(fileName).ToLowerInvariant() switch
+    {
+        ".pdf" => "application/pdf",
+        ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".md" or ".markdown" => "text/markdown; charset=utf-8",
+        ".txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream"
+    };
 
     private static bool TryDelete(string path)
     {

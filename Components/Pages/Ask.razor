@@ -4,7 +4,7 @@
 <PageTitle>Ask</PageTitle>
 
 <h1>Ask your documents</h1>
-<p class="muted">Retrieval + OpenCode answer. Inline <code>[Source N, p. X]</code> citations become links that open the source PDF at the cited page and text.</p>
+<p class="muted">Retrieval + OpenCode answer. Citations link to the original source file; PDF links open at the cited page.</p>
 
 <div class="form">
     <textarea @bind="_query" @bind:event="oninput" placeholder="What cloud experience does the candidate have?" rows="3" disabled="@_busy"></textarea>

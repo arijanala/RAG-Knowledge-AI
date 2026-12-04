@@ -245,6 +245,7 @@ public class ProductionHardeningTests
         public Task<long> DeleteDocumentAsync(string documentId, string? tenantId, CancellationToken cancellationToken) => Task.FromResult(0L);
         public Task<List<DocumentInfo>> ListDocumentsAsync(string? tenantId, CancellationToken cancellationToken) => Task.FromResult(new List<DocumentInfo>());
         public Task<DocumentInfo?> GetDocumentAsync(string documentId, string? tenantId, CancellationToken cancellationToken) => Task.FromResult<DocumentInfo?>(null);
+        public Task<DocumentInfo?> FindDocumentBySourceHashAsync(string sourceHash, string? tenantId, CancellationToken cancellationToken) => Task.FromResult<DocumentInfo?>(null);
     }
 
     private sealed class FakeTokens : ITokenCounter

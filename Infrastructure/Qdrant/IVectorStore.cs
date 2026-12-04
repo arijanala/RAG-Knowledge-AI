@@ -34,4 +34,5 @@ public interface IVectorStore
     Task<long> DeleteDocumentAsync(string documentId, string? tenantId, CancellationToken cancellationToken);
     Task<List<DocumentInfo>> ListDocumentsAsync(string? tenantId, CancellationToken cancellationToken);
     Task<DocumentInfo?> GetDocumentAsync(string documentId, string? tenantId, CancellationToken cancellationToken);
+    Task<DocumentInfo?> FindDocumentBySourceHashAsync(string sourceHash, string? tenantId, CancellationToken cancellationToken);
 }

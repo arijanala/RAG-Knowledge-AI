@@ -18,7 +18,8 @@ public sealed record IndexingJob(
     int TotalChunks,
     string? Error,
     DateTimeOffset CreatedAt,
-    DateTimeOffset? CompletedAt = null)
+    DateTimeOffset? CompletedAt = null,
+    string Stage = "Queued")
 {
     public static IndexingJob Create(string? fileName) => new(
         JobId: Guid.NewGuid().ToString("N"),

@@ -1,44 +1,44 @@
 @page "/index"
 @inject ApiClient Api
 
-<PageTitle>Index PDFs</PageTitle>
+<PageTitle>Index documents</PageTitle>
 
-<h1>Index PDFs</h1>
-<p class="muted">Upload one/multiple PDFs or a folder → extract → sanitize → token-chunk → embed → Qdrant. Max 20 MB per PDF.</p>
+<h1>Index documents</h1>
+<p class="muted">Upload PDF, DOCX, Markdown, or plain text files. Max 20 MB per file. Identical file contents are detected before embedding.</p>
 
 <div class="form">
-    <label class="muted" for="pdf-files">PDF file(s)</label>
-    <InputFile id="pdf-files" OnChange="OnFileChanged" accept="application/pdf,.pdf" multiple disabled="@_busy" />
-    <label class="muted" for="pdf-folder">Folder (selects PDFs inside)</label>
-    <InputFile id="pdf-folder" OnChange="OnFileChanged" accept="application/pdf,.pdf" multiple webkitdirectory disabled="@_busy" />
+    <label class="muted" for="doc-files">Files</label>
+    <InputFile id="doc-files" OnChange="OnFileChanged" accept=".pdf,.docx,.md,.markdown,.txt" multiple disabled="@_busy" />
+    <label class="muted" for="doc-folder">Folder (supported files inside)</label>
+    <InputFile id="doc-folder" OnChange="OnFileChanged" accept=".pdf,.docx,.md,.markdown,.txt" multiple webkitdirectory disabled="@_busy" />
     <div class="row">
         <button class="btn secondary" @onclick="Preview" disabled="@(_busy || _files.Count == 0)">Preview @(_files.Count > 0 ? _files.Count : "")</button>
         <button class="btn" @onclick="OnIndex" disabled="@(_busy || _files.Count == 0)">Index @(_files.Count > 0 ? _files.Count : "")</button>
         @if (_files.Count > 0)
         {
-            <span class="muted">@_files.Count PDF@(_files.Count == 1 ? "" : "s") selected</span>
+            <span class="muted">@_files.Count file@(_files.Count == 1 ? "" : "s") selected</span>
         }
     </div>
 </div>
 
-@if (_busy) { <p class="muted"><span class="spinner"></span> Working…</p> }
+@if (_busy) { <p class="muted"><span class="spinner"></span> @_operation document @_progressIndex of @_progressTotal: @_currentFile</p> }
 @if (_error is not null) { <div class="alert error">@_error</div> }
 
 @if (_previews.Count > 0)
 {
     <section class="answer">
-        <h3>Preview @_previews.Count PDF@(_previews.Count == 1 ? "" : "s")</h3>
+        <h3>Preview @_previews.Count document@(_previews.Count == 1 ? "" : "s")</h3>
         @foreach (var preview in _previews)
         {
             <div class="meta">
                 <span>@preview.FileName</span>
-                <span>@preview.PageCount pages</span>
+                @if (preview.PageCount > 0) { <span>@preview.PageCount pages</span> }
                 <span>@preview.TotalCharacters chars</span>
                 <span>@preview.ChunkCount chunks</span>
             </div>
             @foreach (var c in preview.Chunks.Take(3))
             {
-                <section class="result"><div class="row"><span class="badge">p. @c.PageNumber</span><span class="badge">chunk @c.ChunkIndex</span></div><p class="prose">@c.Text</p></section>
+                <section class="result"><div class="row">@if (preview.PageCount > 0) { <span class="badge">p. @c.PageNumber</span> }<span class="badge">chunk @c.ChunkIndex</span></div><p class="prose">@c.Text</p></section>
             }
         }
     </section>
@@ -47,14 +47,14 @@
 @if (_indexes.Count > 0)
 {
     <section class="answer">
-        <h3>✅ Indexed @_indexes.Count PDF@(_indexes.Count == 1 ? "" : "s")</h3>
+        <h3>✅ Indexed @_indexes.Count document@(_indexes.Count == 1 ? "" : "s")</h3>
         @foreach (var index in _indexes)
         {
             <div class="meta">
                 <span>documentId: <code>@index.DocumentId</code></span>
                 <span>@index.FileName</span>
                 <span>@index.IndexedChunks chunks</span>
-                <span>@index.PageCount pages</span>
+                @if (index.PageCount > 0) { <span>@index.PageCount pages</span> }
                 <span>@index.TotalCharacters chars</span>
                 <span>@index.ElapsedMs ms</span>
                 <span>collection: <code>@index.Collection</code></span>
@@ -75,12 +75,16 @@
     private readonly List<PreviewResponse> _previews = new();
     private bool _busy;
     private string? _error;
+    private int _progressIndex;
+    private int _progressTotal;
+    private string? _currentFile;
+    private string _operation = "Working on";
 
     private void OnFileChanged(InputFileChangeEventArgs e)
     {
         _files.Clear();
         _files.AddRange(e.GetMultipleFiles(int.MaxValue)
-            .Where(f => f.Name.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)));
+            .Where(IsSupported));
         _previews.Clear();
         _indexes.Clear();
         _error = null;
@@ -89,12 +93,14 @@
     private async Task Preview()
     {
         if (_files.Count == 0) return;
-        _busy = true; _error = null; _previews.Clear();
+        _busy = true; _operation = "Previewing"; _error = null; _previews.Clear();
         var errors = new List<string>();
         try
         {
-            foreach (var file in _files.ToList())
+            var files = _files.ToList(); _progressTotal = files.Count; _progressIndex = 0;
+            foreach (var file in files)
             {
+                _progressIndex++; _currentFile = file.Name; await InvokeAsync(StateHasChanged);
                 try
                 {
                     using var s = file.OpenReadStream(MaxFileSize);
@@ -112,12 +118,14 @@
     private async Task OnIndex()
     {
         if (_files.Count == 0) return;
-        _busy = true; _error = null; _indexes.Clear();
+        _busy = true; _operation = "Indexing"; _error = null; _indexes.Clear();
         var errors = new List<string>();
         try
         {
-            foreach (var file in _files.ToList())
+            var files = _files.ToList(); _progressTotal = files.Count; _progressIndex = 0;
+            foreach (var file in files)
             {
+                _progressIndex++; _currentFile = file.Name; await InvokeAsync(StateHasChanged);
                 try
                 {
                     using var s = file.OpenReadStream(MaxFileSize);
@@ -131,4 +139,8 @@
         }
         finally { _busy = false; }
     }
+
+    private static bool IsSupported(IBrowserFile file)
+        => new[] { ".pdf", ".docx", ".md", ".markdown", ".txt" }
+            .Contains(Path.GetExtension(file.Name), StringComparer.OrdinalIgnoreCase);
 }

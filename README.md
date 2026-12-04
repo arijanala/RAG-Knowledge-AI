@@ -2,7 +2,7 @@
 
 A local document Q&A / Retrieval-Augmented Generation (RAG) API built with **.NET 10**, **OpenCode CLI**, and **Qdrant**.
 
-The current implementation accepts PDF documents, extracts their text, splits it into overlapping chunks, generates embeddings, stores those vectors in Qdrant, retrieves relevant passages for a question, and asks OpenCode CLI (`opencode/big-pickle`) to generate an answer grounded in the retrieved passages.
+The current implementation accepts PDF, DOCX, Markdown, and plain-text documents, extracts their text locally, splits it into overlapping chunks, generates embeddings, stores those vectors in Qdrant, retrieves relevant passages for a question, and asks OpenCode CLI (`opencode/big-pickle`) to generate an answer grounded in the retrieved passages.
 
 > **Project status:** The local indexing, vector storage, semantic search, and RAG question-answering flow have been tested with pdf files.
 
@@ -31,7 +31,7 @@ The current implementation accepts PDF documents, extracts their text, splits it
 
 Optional overrides — copy `.env.example` to `.env` and edit: `API_PORT` (if 5085 is busy), `QDRANT_API_KEY`, `OPENCODE_VERSION` (pin e.g. `2.4.2` for reproducible builds), `OPENCODE_WARMUP`, `OPENCODE_THINK`, `EMBEDDING_THREADS` (0 = ONNX Runtime chooses automatically), and `RETRIEVAL_HYBRID`.
 
-Data lives in four named volumes: `api_blobs` (source PDFs), `qdrant_storage` (vectors), `opencode_data` (CLI state), `dp_keys` (Blazor anti-forgery keys). `App_Data/` is gitignored; a fresh clone starts empty.
+Data lives in four named volumes: `api_blobs` (original source documents), `qdrant_storage` (vectors), `opencode_data` (CLI state), `dp_keys` (Blazor anti-forgery keys). `App_Data/` is gitignored; a fresh clone starts empty.
 
 The API is published on loopback only and has **no authentication** — do not expose it to an untrusted network. Citations open the stored PDF inline in the browser's native viewer at the cited page.
 
@@ -63,7 +63,7 @@ Hardening already applied in this revision:
 - Config values are validated at startup; query/system-prompt lengths, score thresholds, uploads, preview size, and the async indexing queue are bounded.
 - Rate limiting is partitioned by client IP with `Retry-After`; CORS uses an explicit allowlist; error responses no longer expose internal exception text.
 - Container runs as a non-root user with a liveness probe on `/live`; development scripts bind Qdrant to loopback.
-- Indexing now retains the source PDF so inline citations are real links that open the PDF at the cited page; the supporting excerpt is shown with the source in the answer.
+- Indexing retains the original source file; citations link to that file and PDF links open at the cited page. The supporting excerpt is shown with the source in the answer.
 
 ## 1. Architecture
 
@@ -255,44 +255,44 @@ All API routes below are prefixed with `/api/v1`.
 |---|---|---|
 | `GET` | `/live`, `/health`, `/ready` | Liveness / dependency health |
 | `POST` | `/chat` | Send a message directly to OpenCode CLI |
-| `POST` | `/documents/preview` | Extract PDF text and preview chunks without indexing |
-| `POST` | `/documents/index` | Extract, chunk, embed, and store a PDF |
-| `POST` | `/documents/index/async` | Queue a PDF for background indexing |
+| `POST` | `/documents/preview` | Extract supported document text and preview chunks without indexing |
+| `POST` | `/documents/index` | Extract, chunk, embed, and store a supported document |
+| `POST` | `/documents/index/async` | Queue a supported document for background indexing |
 | `POST` | `/documents/search` | Retrieve similar document chunks |
 | `POST` | `/documents/ask` | Retrieve passages and generate an answer using OpenCode CLI |
-| `GET` | `/documents/{documentId}/file` | Stream the retained source PDF (supports HTTP range) |
+| `GET` | `/documents/{documentId}/file` | Stream the retained source file (supports HTTP range) |
 
-PDF endpoints accept a multipart form upload with the field name `file`.
+Document endpoints accept a multipart form upload with the field name `file`. Supported extensions are `.pdf`, `.docx`, `.md`, `.markdown`, and `.txt`; the maximum upload size is 20 MB by default.
 
-### 8.1 Preview a PDF
+### 8.1 Preview a document
 
 ```powershell
 curl.exe -X POST `
   http://localhost:5085/api/v1/documents/preview `
-  -F "file=@C:\path\to\document.pdf;type=application/pdf"
+  -F "file=@C:\path\to\document.docx"
 ```
 
-Use preview first to check whether the PDF text is extracted correctly and how many chunks will be created.
+Use preview first to check whether document text is extracted correctly and how many chunks will be created. DOCX extraction reads the Open XML document body; Markdown keeps headings, lists, and code while removing common formatting; plain text is decoded as UTF-8 (including BOM-marked UTF-16 files).
 
-### 8.2 Index a PDF
+### 8.2 Index a document
 
-Example using the development CV:
+Example using a DOCX file:
 
 ```powershell
 curl.exe -X POST `
   http://localhost:5085/api/v1/documents/index `
-  -F "file=@C:\Users\projects\RAG.Knowledge.AI\docs\Instructions.pdf;type=application/pdf"
+  -F "file=@C:\path\to\document.docx"
 ```
 
 The indexing endpoint:
 
-1. Validates the uploaded PDF.
-2. Extracts text page by page with PdfPig.
+1. Validates the file extension and size.
+2. Extracts text locally with PdfPig for PDF, Open XML parsing for DOCX, and text readers for Markdown/TXT.
 3. Splits text into token-aware chunks (384 tokens with 64-token overlap by default), preferring word boundaries.
 4. Embeds chunks with the local `BGE-small-en-v1.5` ONNX model.
 5. Stores the vectors and payload metadata in Qdrant.
 
-Each Qdrant point includes metadata such as `documentId`, `fileName`, `chunkIndex`, `pageNumber`, and the chunk `text`.
+Each Qdrant point includes metadata such as `documentId`, `fileName`, `chunkIndex`, `pageNumber`, and the chunk `text`. An exact SHA-256 hash of the uploaded file is checked before extraction/embedding; duplicate content returns HTTP `409` with code `DOCUMENT_DUPLICATE` and the existing `documentId`. The check is tenant-scoped when tenant IDs are supplied. The UI shows file-by-file indexing progress and displays validation, duplicate, and indexing-stage errors.
 
 ### 8.3 Search indexed content
 
@@ -547,7 +547,7 @@ Open `http://localhost:5085`. Liveness is `GET /live`; dependency readiness is `
 
 | Volume | Mount | Purpose |
 |---|---|---|
-| `api_blobs` | `/app/App_Data/documents` | Retained source PDFs for citation links |
+| `api_blobs` | `/app/App_Data/documents` | Retained source documents for citation links |
 | `qdrant_storage` | `/qdrant/storage` | Vector index |
 | `opencode_data` | `/home/app/.local/share/opencode` | OpenCode v2 SQLite DB (accounts/settings) |
 | `dp_keys` | `/home/app/.aspnet` | ASP.NET DataProtection keys (Blazor anti-forgery) |

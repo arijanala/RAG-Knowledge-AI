@@ -408,6 +408,32 @@ public sealed class QdrantVectorStore : IVectorStore
             Str(payload, "tenantId"));
     }
 
+    public async Task<DocumentInfo?> FindDocumentBySourceHashAsync(string sourceHash, string? tenantId, CancellationToken cancellationToken)
+    {
+        await EnsureCollectionAsync(cancellationToken);
+        var must = new JsonArray
+        {
+            new JsonObject { ["key"] = "sourceHash", ["match"] = new JsonObject { ["value"] = sourceHash } }
+        };
+        if (tenantId is not null)
+            must.Add(new JsonObject { ["key"] = "tenantId", ["match"] = new JsonObject { ["value"] = tenantId } });
+        var body = new JsonObject
+        {
+            ["limit"] = 1,
+            ["with_payload"] = true,
+            ["with_vector"] = false,
+            ["filter"] = new JsonObject { ["must"] = must }
+        };
+        var resp = await _http.PostAsJsonAsync($"/collections/{Collection}/points/scroll", body, Json, cancellationToken);
+        resp.EnsureSuccessStatusCode();
+        var json = await resp.Content.ReadFromJsonAsync<JsonNode>(Json, cancellationToken);
+        var payload = json?["result"]?["points"]?.AsArray().FirstOrDefault()?["payload"];
+        var id = Str(payload, "documentId");
+        return id is null ? null : new DocumentInfo(id, Str(payload, "fileName"), 1,
+            Int(payload, "pageNumber"), Str(payload, "documentHash"), Int(payload, "documentVersion") ?? 1,
+            Str(payload, "tenantId"));
+    }
+
     private static JsonObject? BuildFilter(string? documentId, string? tenantId, string? fileName)
     {
         var must = new JsonArray();

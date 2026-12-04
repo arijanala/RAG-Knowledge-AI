@@ -22,7 +22,7 @@ public sealed class IndexingBackgroundService : BackgroundService
         await foreach (var request in _queue.Reader.ReadAllAsync(stoppingToken))
         {
             var job = _queue.GetJob(request.JobId);
-            if (job != null) _queue.UpdateJob(job with { Status = IndexingJobStatus.Running });
+            if (job != null) _queue.UpdateJob(job with { Status = IndexingJobStatus.Running, Stage = "Starting" });
 
             try
             {
@@ -30,11 +30,17 @@ public sealed class IndexingBackgroundService : BackgroundService
                 var ingestion = scope.ServiceProvider.GetRequiredService<IDocumentIngestionService>();
 
                 using var stream = new MemoryStream(request.PdfBytes);
-                var result = await ingestion.IndexPdfAsync(new IndexPdfRequest(
-                    PdfStream: stream,
+                var result = await ingestion.IndexDocumentAsync(new IndexDocumentRequest(
+                    DocumentStream: stream,
                     FileName: request.FileName,
+                    ContentType: request.ContentType,
                     TenantId: request.TenantId,
-                    DocumentId: request.DocumentId), stoppingToken);
+                    DocumentId: request.DocumentId,
+                    Progress: stage =>
+                    {
+                        var latest = _queue.GetJob(request.JobId);
+                        if (latest is not null) _queue.UpdateJob(latest with { Stage = stage });
+                    }), stoppingToken);
 
                 var current = _queue.GetJob(request.JobId) ?? job;
                 if (result.IsSuccess)
@@ -45,6 +51,7 @@ public sealed class IndexingBackgroundService : BackgroundService
                         JobId = request.JobId,
                         DocumentId = o.DocumentId,
                         Status = IndexingJobStatus.Completed,
+                        Stage = "Completed",
                         IndexedChunks = o.IndexedChunks,
                         TotalChunks = o.IndexedChunks,
                         CompletedAt = DateTimeOffset.UtcNow
@@ -58,7 +65,10 @@ public sealed class IndexingBackgroundService : BackgroundService
                     {
                         JobId = request.JobId,
                         Status = IndexingJobStatus.Failed,
-                        Error = "INDEXING_FAILED",
+                        Stage = "Failed",
+                        Error = result.Error?.StartsWith("DOCUMENT_ALREADY_INDEXED:", StringComparison.Ordinal) == true
+                            ? "DOCUMENT_DUPLICATE" : result.Error?.StartsWith("INDEXING_FAILED:", StringComparison.Ordinal) == true
+                                ? result.Error.Split(':', 2)[1] : "DOCUMENT_INDEXING_INVALID",
                         CompletedAt = DateTimeOffset.UtcNow
                     });
                 }

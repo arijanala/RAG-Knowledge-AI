@@ -9,7 +9,8 @@ public sealed record IndexingJobRequest(
     byte[] PdfBytes,
     string FileName,
     string? TenantId,
-    string? DocumentId);
+    string? DocumentId,
+    string? ContentType = null);
 
 public interface IIndexingJobQueue
 {

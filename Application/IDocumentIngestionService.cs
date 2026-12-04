@@ -2,15 +2,20 @@
 
 namespace RAG.Knowledge.AI.Application;
 
-public sealed record IndexPdfRequest(
-    Stream PdfStream,
+public sealed record IndexDocumentRequest(
+    Stream DocumentStream,
     string FileName,
     string? ContentType = null,
     string? TenantId = null,
     string? DocumentId = null,
     int DocumentVersion = 1,
     int MaxPages = 0,
-    bool Reindex = true);
+    bool Reindex = false,
+    Action<string>? Progress = null);
+
+// Compatibility for callers that still use the PDF-specific API.
+public sealed record IndexPdfRequest(Stream PdfStream, string FileName, string? ContentType = null,
+    string? TenantId = null, string? DocumentId = null, int DocumentVersion = 1, int MaxPages = 0, bool Reindex = true);
 
 public sealed record IndexOutcome(
     string DocumentId,
@@ -26,6 +31,7 @@ public sealed record IndexOutcome(
 
 public interface IDocumentIngestionService
 {
+    Task<Result<IndexOutcome>> IndexDocumentAsync(IndexDocumentRequest request, CancellationToken cancellationToken);
     Task<Result<IndexOutcome>> IndexPdfAsync(IndexPdfRequest request, CancellationToken cancellationToken);
     Task<long> DeleteDocumentAsync(string documentId, string? tenantId, CancellationToken cancellationToken);
 }

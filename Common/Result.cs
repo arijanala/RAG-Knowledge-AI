@@ -32,5 +32,6 @@ public enum ResultErrorKind
     NotFound,
     Transient,
     Permanent,
+    Conflict,
     Unknown
 }

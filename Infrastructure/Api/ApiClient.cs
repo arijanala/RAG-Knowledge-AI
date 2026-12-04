@@ -52,7 +52,7 @@ public sealed class ApiClient
         using var content = new MultipartFormDataContent();
         content.Add(new StreamContent(pdf), "file", fileName);
         using var resp = await _http.PostAsync("/api/v1/documents/preview", content, ct);
-        if (!resp.IsSuccessStatusCode) return null;
+        if (!resp.IsSuccessStatusCode) throw await ApiError(resp, ct);
         return await resp.Content.ReadFromJsonAsync<PreviewResponse>(JsonOptions, ct);
     }
 
@@ -61,8 +61,24 @@ public sealed class ApiClient
         using var content = new MultipartFormDataContent();
         content.Add(new StreamContent(pdf), "file", fileName);
         using var resp = await _http.PostAsync("/api/v1/documents/index", content, ct);
-        if (!resp.IsSuccessStatusCode) return null;
+        if (!resp.IsSuccessStatusCode) throw await ApiError(resp, ct);
         return await resp.Content.ReadFromJsonAsync<IndexResponse>(JsonOptions, ct);
+    }
+
+    private static async Task<HttpRequestException> ApiError(HttpResponseMessage response, CancellationToken ct)
+    {
+        var body = await response.Content.ReadAsStringAsync(ct);
+        try
+        {
+            using var json = JsonDocument.Parse(body);
+            var message = json.RootElement.TryGetProperty("error", out var error) ? error.GetString()
+                : json.RootElement.TryGetProperty("detail", out var detail) ? detail.GetString() : null;
+            return new HttpRequestException(message ?? $"Document request failed ({(int)response.StatusCode}).", null, response.StatusCode);
+        }
+        catch (JsonException)
+        {
+            return new HttpRequestException($"Document request failed ({(int)response.StatusCode}).", null, response.StatusCode);
+        }
     }
 
     public async Task<List<DocumentInfo>> ListDocumentsAsync(CancellationToken ct = default)

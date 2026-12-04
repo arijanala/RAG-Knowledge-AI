@@ -110,6 +110,8 @@ builder.Services.AddHybridCache();
 builder.Services.AddSingleton<PdfPigTextExtractor>();
 builder.Services.AddSingleton<IPdfTextExtractor, OcrFallbackTextExtractor>();
 builder.Services.AddSingleton<IPdfValidator, PdfValidator>();
+builder.Services.AddSingleton<IDocumentFileValidator, DocumentFileValidator>();
+builder.Services.AddSingleton<IDocumentTextExtractor, DocumentTextExtractor>();
 builder.Services.AddSingleton<IDocumentBlobStore, LocalDocumentBlobStore>();
 builder.Services.AddSingleton<ITokenCounter, ApproxTokenCounter>();
 builder.Services.AddSingleton<ITextChunker, TokenTextChunker>();
