@@ -1,4 +1,4 @@
-﻿# Knowledge Assistant API
+# Knowledge Assistant API
 
 A local document Q&A / Retrieval-Augmented Generation (RAG) API built with **.NET 10**, **OpenCode CLI**, and **Qdrant**.
 
@@ -29,7 +29,7 @@ The current implementation accepts PDF documents, extracts their text, splits it
    docker compose down -v            # stop AND delete PDFs, vectors, CLI state
    ```
 
-Optional overrides — copy `.env.example` to `.env` and edit: `API_PORT` (if 5085 is busy), `QDRANT_API_KEY`, `OPENCODE_VERSION` (pin e.g. `2.4.2` for reproducible builds), `OPENCODE_WARMUP`, `OPENCODE_THINK`, `EMBEDDING_THREADS` (0 = ONNX Runtime chooses automatically).
+Optional overrides — copy `.env.example` to `.env` and edit: `API_PORT` (if 5085 is busy), `QDRANT_API_KEY`, `OPENCODE_VERSION` (pin e.g. `2.4.2` for reproducible builds), `OPENCODE_WARMUP`, `OPENCODE_THINK`, `EMBEDDING_THREADS` (0 = ONNX Runtime chooses automatically), and `RETRIEVAL_HYBRID`.
 
 Data lives in four named volumes: `api_blobs` (source PDFs), `qdrant_storage` (vectors), `opencode_data` (CLI state), `dp_keys` (Blazor anti-forgery keys). `App_Data/` is gitignored; a fresh clone starts empty.
 
@@ -312,6 +312,40 @@ Invoke-RestMethod `
 The search endpoint embeds the question with the same embedding model and uses cosine similarity to retrieve relevant Qdrant points. Set `Retrieval:Hybrid` to also search the indexed chunk text and fuse keyword and vector rankings. Hybrid mode creates a Qdrant full-text payload index on `text` (including for existing collections); its returned scores are fusion scores, not cosine similarity. Keyword matches are bounded to 5,000 candidates per request.
 
 Use this endpoint to inspect retrieval quality independently of answer generation.
+
+### 8.3.1 Evaluate retrieval quality
+
+The evaluation runner is a dependency-free .NET 10 console project. It calls `/documents/search` and does not call an LLM. The API and Qdrant must be running first. From the repository root, run the included demo suite with PowerShell syntax (the backtick is the line-continuation character and must be the final character on each continued line):
+
+```powershell
+dotnet run --project tools/RetrievalEvaluation -- `
+  --cases tools/RetrievalEvaluation/evaluation/demo-cases.json `
+  --seed-demo `
+  --base-url http://localhost:5085 `
+  -k 2 `
+  --label vector-only `
+  --out tools/RetrievalEvaluation/evaluation/results/vector-only.json
+```
+
+If your current directory is `tools/RetrievalEvaluation`, use the shorter relative paths:
+
+```powershell
+dotnet run -- `
+  --cases evaluation/demo-cases.json `
+  --seed-demo `
+  --base-url http://localhost:5085 `
+  -k 2 `
+  --label vector-only `
+  --out evaluation/results/vector-only.json
+```
+
+Or run `.\tools\RetrievalEvaluation\run-demo.ps1` from the repository root, or `.\run-demo.ps1` from the evaluation project directory. It selects the correct paths and saves a report named for the label.
+
+The demo option indexes four small synthetic PDFs, runs four known-answer retrieval cases against the top two results, then deletes those temporary documents. You should see four result lines plus aggregate Recall@2, MRR@2, and hit rate; the JSON report includes per-query results and Precision@2. Similarity rankings can vary with embedding/configuration, so scores are measured rather than assumed. The first run may take longer while the local embedding model warms up.
+
+To compare hybrid search, set `RETRIEVAL_HYBRID=true` in `.env`, recreate the API container with `docker compose up -d --force-recreate api`, then rerun the command with `--seed-demo --label hybrid --out tools/RetrievalEvaluation/evaluation/results/hybrid.json`. For a local API process, set `$env:Retrieval__Hybrid = "true"` before starting it.
+
+For your own corpus, copy `tools/RetrievalEvaluation/evaluation/retrieval-cases.template.json` to a new JSON file in that folder. Each case has a `query` and a `relevant` array; identify a passage by `documentId` and optionally `pageNumber` and `chunkIndex`. You can also identify it by `fileName`. Manually verify the relevant passage against the source document, then run the tool without `--seed-demo`. Keep the same suite and K when comparing settings. Reports under `tools/RetrievalEvaluation/evaluation/results/` are ignored by git.
 
 ### 8.4 Ask a question (RAG)
 

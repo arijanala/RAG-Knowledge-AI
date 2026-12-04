@@ -1,0 +1,15 @@
+{
+  "name": "My document collection",
+  "cases": [
+    {
+      "query": "A realistic question your users would ask",
+      "relevant": [
+        {
+          "documentId": "document-id-from-search-results",
+          "pageNumber": 3,
+          "chunkIndex": 7
+        }
+      ]
+    }
+  ]
+}

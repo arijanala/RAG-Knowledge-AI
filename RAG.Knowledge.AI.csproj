@@ -9,6 +9,9 @@
 
   <ItemGroup>
     <Compile Remove="RAG.Knowledge.AI.Tests/**/*.cs" />
+    <Compile Remove="tools/RetrievalEvaluation/**/*.cs" />
+    <Content Remove="tools/RetrievalEvaluation/**" />
+    <None Remove="tools/RetrievalEvaluation/**" />
   </ItemGroup>
 
   <ItemGroup>

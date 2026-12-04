@@ -1,0 +1,29 @@
+{
+  "name": "Built-in retrieval demo",
+  "cases": [
+    {
+      "query": "Which database stores passage vectors and searches them with cosine similarity?",
+      "relevant": [
+        { "fileName": "retrieval-eval-vector-store.pdf", "pageNumber": 1 }
+      ]
+    },
+    {
+      "query": "How can text be extracted from image-only scanned PDF pages?",
+      "relevant": [
+        { "fileName": "retrieval-eval-scanned-pdf.pdf", "pageNumber": 1 }
+      ]
+    },
+    {
+      "query": "What metric rewards ranking the first relevant passage near the top?",
+      "relevant": [
+        { "fileName": "retrieval-eval-search-metrics.pdf", "pageNumber": 1 }
+      ]
+    },
+    {
+      "query": "How do citations open the original source document on the right page?",
+      "relevant": [
+        { "fileName": "retrieval-eval-citations.pdf", "pageNumber": 1 }
+      ]
+    }
+  ]
+}

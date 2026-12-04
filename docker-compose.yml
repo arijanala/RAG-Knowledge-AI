@@ -33,6 +33,7 @@ services:
       OpenCode__CliPath: "/usr/local/bin/opencode"
       OpenCode__Warmup: "${OPENCODE_WARMUP:-true}"
       OpenCode__Think: "${OPENCODE_THINK:-true}"
+      Retrieval__Hybrid: "${RETRIEVAL_HYBRID:-false}"
       # 0 = ONNX Runtime chooses; set to the container CPU limit if inference oversubscribes.
       Embedding__IntraOpThreadCount: "${EMBEDDING_THREADS:-0}"
       Cors__AllowedOrigins__0: "http://localhost:${API_PORT:-5085}"
