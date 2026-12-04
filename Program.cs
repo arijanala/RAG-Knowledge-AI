@@ -107,7 +107,8 @@ builder.Services.AddMemoryCache();
 builder.Services.AddHybridCache();
 
 // Domain services
-builder.Services.AddSingleton<IPdfTextExtractor, PdfPigTextExtractor>();
+builder.Services.AddSingleton<PdfPigTextExtractor>();
+builder.Services.AddSingleton<IPdfTextExtractor, OcrFallbackTextExtractor>();
 builder.Services.AddSingleton<IPdfValidator, PdfValidator>();
 builder.Services.AddSingleton<IDocumentBlobStore, LocalDocumentBlobStore>();
 builder.Services.AddSingleton<ITokenCounter, ApproxTokenCounter>();

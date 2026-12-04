@@ -6,7 +6,7 @@ WORKDIR /app
 EXPOSE 8080
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl tar bash \
+    && apt-get install -y --no-install-recommends ca-certificates curl tar bash poppler-utils tesseract-ocr tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/* \
     && (getent group app >/dev/null || groupadd --gid 10001 app) \
     && (id -u app >/dev/null || useradd --uid 10001 --gid app --home-dir /home/app --create-home --shell /bin/bash app) \

@@ -8,7 +8,7 @@ The current implementation accepts PDF documents, extracts their text, splits it
 
 ## Quick start from a fresh clone (Docker only)
 
-**No .NET SDK, no local OpenCode installation, no local embedding service, and no local Qdrant are needed.** The image contains the app, the BGE-small-en-v1.5 ONNX model files (bundled under `Models/`, ~34 MB — keep this directory in git), and OpenCode CLI v2; Compose starts Qdrant on a private network.
+**No .NET SDK, no local OpenCode installation, no local embedding service, and no local Qdrant are needed.** The image contains the app, BGE-small-en-v1.5 ONNX model files, OpenCode CLI v2, and the local Poppler/Tesseract tools used for optional OCR; Compose starts Qdrant on a private network.
 
 1. Install **Docker Desktop** (or Docker Engine + Compose plugin) and make sure the daemon is running with Linux containers.
 2. Clone and launch:
@@ -208,11 +208,14 @@ The current `Program.cs` configures the services directly:
 | Embedding model | `BAAI/bge-small-en-v1.5` ONNX int8 |
 | Chat model | `opencode/big-pickle` |
 | Qdrant collection | `knowledge_chunks_bge_small_en_v1_5` |
+
 | Vector size | `384` |
 | Vector distance | Cosine |
 | Embedding batch size | `32` |
 | Chunk size | `384` tokens (approximately) |
 | Chunk overlap | `64` tokens (approximately) |
+
+Scanned-PDF OCR is optional and disabled by default. Set `Pdf:OcrFallback` to `true` to OCR pages with no extractable text. Docker includes Poppler and English Tesseract data. For local runs, install `pdftoppm` and `tesseract` with the configured language data, or set `Pdf:PdfToPpmPath` and `Pdf:TesseractPath` to their executable paths. `Pdf:OcrMaxDimension`, `Pdf:OcrLanguage`, and `Pdf:OcrTimeoutSeconds` control rasterization and OCR.
 
 Both HTTP clients have explicit timeouts: five minutes for OpenCode CLI and two minutes for Qdrant.
 
@@ -448,7 +451,7 @@ This is still a local development setup, not a production deployment guide. Serv
 - **Prompting and input bounds:** evidence is escaped and delimited with data-only rules applied last; `Rag:MaxContextTokens` is reserved before packing evidence. Query length, score threshold, upload size/pages/chunks, async queue, rate limiting, and CORS are bounded.
 - **Reindexing:** `DocumentId` is stable from tenant + filename; `Reindex=true` predeletes and rolls back on failure. Point IDs are `{documentId}:{chunkIndex}`, so tenant changes require a reindex. Atomicity is "atomic-ish", not transactional. `tenantId` is client-supplied and the UI passes `null`. Source PDF blobs are replaced atomically and removed on delete.
 - **Retrieval quality:** cosine scores are not calibrated confidence; citations are validated against retrieved chunks, but correctness is not guaranteed.
-- **PDF handling:** extraction can include encoding or spacing artifacts; scanned PDFs need OCR (`Pdf:OcrFallback` is not implemented). Citations use the browser's native PDF viewer; text-level highlighting is not provided.
+- **PDF handling:** extraction can include encoding or spacing artifacts. Optional `Pdf:OcrFallback` uses local Poppler and Tesseract on pages where PDF text extraction returns no text; it is disabled by default and OCR quality depends on scan quality and installed language data. Citations use the browser's native PDF viewer; text-level highlighting is not provided.
 - **Deployment:** no auth/tenant enforcement, no TLS, and the in-process indexing queue is not shared across replicas — run a single `api` replica until a durable queue exists. The multi-file UI uploads sequentially and the APIs remain single-file; per-file UI cap is 20 MB and the total request cap is 32 MB.
 
 ### Next engineering tasks
@@ -457,7 +460,7 @@ This is still a local development setup, not a production deployment guide. Serv
 2. Add retrieval eval tooling before changing embeddings, chunking, or adding reranking.
 3. Replace the in-process indexing queue with a durable queue for multi-replica deployments.
 4. Add server-side multi-file `/documents/index` and `/documents/preview`.
-5. Add OCR fallback and PDF normalization improvements.
+5. Improve OCR fallback quality and PDF normalization.
 6. Move blobs to object storage and add auth checks on `/documents/{id}/file`.
 7. Add structured logging and request correlation IDs.
 
